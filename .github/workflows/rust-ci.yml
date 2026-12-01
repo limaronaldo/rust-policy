@@ -17,18 +17,18 @@ env:
   CARGO_NET_RETRY: "10"
   RUST_BACKTRACE: "1"
   # BEGIN managed sums (scripts/release.py writes this block; do not edit by hand)
-  POLICY_VERSION: "1.4.0"
+  POLICY_VERSION: "1.4.1"
   POLICY_REPO: "limaronaldo/rust-policy"
   POLICY_FILE_SUMS: |
-    2294fc967273e5b59b8ab74bb2f868422e7f5f92e43bf1bff5b3a3da6beb1ba8  .rust-policy/check.sh
-    72aaa4e0b1503cc1485c9dfe557aeecc4fd0910c4df87ae58a41e172d86bdc0f  .rust-policy/policy.py
-    70bbaa57807093c39c26b8e9c038c1d6e3d70bde9d7d4d01d30be7cfba8579a2  docs/rust-policy/guide.md
+    2681a041487c4ea5dcb5513252f7a2d7182728043eb68dd14791cfab54f03eba  .rust-policy/check.sh
+    f48b2ffd0a247bdf57d4a966f59ce256fbcabd966011601d5810f866ba1fa220  .rust-policy/policy.py
+    2d4267a4761de472d79a1db8ad7b7ef838aa2fb8ba1ec26588859025af321215  docs/rust-policy/guide.md
     3995cf67c5b9b34c81196fb3bfc3107c48a30a26423766bac7ba05794b2da520  .claude/agents/rust-reviewer.md
     9c2cb660d9b6220967255e54a4aba34e77e5b4fe7f87619162cc4d447a99107c  .codex/agents/rust-reviewer.toml
-    58d270243bb2e37c2ccfe59b1b3a66405a9dca88d90b3849af5963076aba3491  docs/rust-policy/AGENTS.rust.md
+    65900bf2a53ef8e0a8480f43e6ea4449702ee782b4820e1fc1d326bd0aceb17c  docs/rust-policy/AGENTS.rust.md
   POLICY_BLOCK_SUMS: |
-    58d270243bb2e37c2ccfe59b1b3a66405a9dca88d90b3849af5963076aba3491  AGENTS.md
-    43a16d07b2ede59595271e059f074f4d5de72d26d029ce7d8563f1fc83f5110d  CLAUDE.md
+    65900bf2a53ef8e0a8480f43e6ea4449702ee782b4820e1fc1d326bd0aceb17c  AGENTS.md
+    b7dd046e1187db461576aae9c003e66872d87cf7ee9c6f9b32ab7168d0ece496  CLAUDE.md
   POLICY_CALLER_SUM: "7127d64cc0a1851fcb4d178b4869885ead30939f676488f3ea8a3ebc14994ab8"
   # END managed sums
 
@@ -421,9 +421,9 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ matrix.dir }}/corpus/${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.dir }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: fuzz-corpus-v1-dir-${{ matrix.dir }}--target-${{ matrix.target }}--${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            fuzz-corpus-${{ matrix.dir }}-${{ matrix.target }}-
+            fuzz-corpus-v1-dir-${{ matrix.dir }}--target-${{ matrix.target }}--
       - name: Fuzz corpus replay (PR) or timed fuzzing and minimization (schedule)
         env:
           FUZZ_DIR: ${{ matrix.dir }}
@@ -435,12 +435,12 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ matrix.dir }}/corpus/${{ matrix.target }}
-          key: fuzz-corpus-${{ matrix.dir }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: fuzz-corpus-v1-dir-${{ matrix.dir }}--target-${{ matrix.target }}--${{ github.run_id }}-${{ github.run_attempt }}
       - name: Upload fuzz crash artifacts on failure
         if: ${{ failure() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: fuzz-crash-${{ matrix.target }}-${{ github.run_id }}
+          name: fuzz-crash-${{ strategy.job-index }}-${{ matrix.target }}-${{ github.run_id }}
           path: ${{ matrix.dir }}/artifacts/${{ matrix.target }}
           if-no-files-found: ignore
           retention-days: 30

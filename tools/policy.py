@@ -72,6 +72,7 @@ KINDS = {"lint", "lint-config", "deny-ignore", "cargo-config", "workflow", "mani
 EXC_MAX_DAYS = 180
 CARGO_CONFIG_ALLOWED = {"net", "http", "registries", "registry", "term", "cargo-new"}
 CARGO_BUILD_ALLOWED = {"jobs", "target-dir", "incremental", "pipelining", "dep-info-basedir"}
+NEXTEST_TOP_ALLOWED = {"nextest-version", "profile", "test-groups", "store"}
 # Patterns without a leading slash match at any depth (CODEOWNERS follows gitignore rules).
 PROTECTED = ("AGENTS.md", "CLAUDE.md", "AGENTS.override.md", "/opencode.json", "/rust-policy.toml",
              "rust-toolchain.toml", "rustfmt.toml", ".rustfmt.toml", "clippy.toml", ".clippy.toml", "/deny.toml",
@@ -294,11 +295,13 @@ def validate_profile(p):
     if fuzz_sanitizer == "none" and paths["unsafe_allowed"]:
         errs.append("fuzz.sanitizer = \"none\" is allowed only when crates.unsafe_allowed is empty")
     fuzz_nightly_seconds = fuzz_tbl.get("nightly_seconds", 600)
-    need(type(fuzz_nightly_seconds) is int and 60 <= fuzz_nightly_seconds <= 3600,
-         f"fuzz.nightly_seconds must be an integer between 60 and 3600: {fuzz_nightly_seconds!r}")
+    need(type(fuzz_nightly_seconds) is int and 60 <= fuzz_nightly_seconds <= 2700,
+         f"fuzz.nightly_seconds must be an integer between 60 and 2700: {fuzz_nightly_seconds!r}")
     fuzz_entries = []
     seen_fuzz = set()
     fuzz_adopted = "fuzz" in (checks if isinstance(checks, list) else [])
+    if fuzz_adopted:
+        need(bool(fuzz_dirs), 'fuzz.dirs must list at least one fuzz directory when "fuzz" is in adoption.checks')
     for v in fuzz_dirs:
         ok = bool(REL_PATH.fullmatch(v)) and "." not in v.split("/") and ".." not in v.split("/")
         need(ok, f"fuzz.dirs: bad path {v!r}")
@@ -330,7 +333,7 @@ def validate_profile(p):
             if not isinstance(b, dict):
                 continue
             tname = b.get("name")
-            if not (isinstance(tname, str) and re.fullmatch(r"[A-Za-z0-9_-]+", tname)):
+            if not (isinstance(tname, str) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_-]*", tname)):
                 errs.append(f"fuzz.dirs: {v}/Cargo.toml has invalid [[bin]] target name {tname!r}")
                 continue
             bpath = b.get("path")
@@ -375,18 +378,14 @@ def validate_profile(p):
     if errs:
         raise ProfileError(errs)
     nextest_profs = set()
-    nx_candidates = [ws_path(".config/nextest.toml", ws_dir), ws_path("nextest.toml", ws_dir)]
-    if ws_dir != ".":
-        nx_candidates += [".config/nextest.toml", "nextest.toml"]
-    for nx_path in nx_candidates:
-        if (ROOT / nx_path).is_file():
-            try:
-                nx_data = load_toml(nx_path) or {}
-            except tomllib.TOMLDecodeError:
-                nx_data = {}
-            if isinstance(nx_data, dict) and isinstance(nx_data.get("profile"), dict):
-                nextest_profs = set(nx_data["profile"])
-            break
+    nx_path = ws_path(".config/nextest.toml", ws_dir)
+    if (ROOT / nx_path).is_file():
+        try:
+            nx_data = load_toml(nx_path) or {}
+        except tomllib.TOMLDecodeError:
+            nx_data = {}
+        if isinstance(nx_data, dict) and isinstance(nx_data.get("profile"), dict):
+            nextest_profs = set(nx_data["profile"])
     unsafe_names = names["unsafe_allowed"]
     out = {f"run_{c}": "true" if c in checks else "false" for c in CHECKS}
     return out | {
@@ -413,7 +412,7 @@ def validate_profile(p):
         "unsafe_owners": " ".join(unsafe_owners),
         "libraries": paths["libraries"], "unsafe_allowed": paths["unsafe_allowed"],
         "miri_exempt": paths["miri_exempt"], "critical": paths["critical"], "pure": paths["pure"],
-        "fuzz_dirs": fuzz_dirs, "ratchet": ratchet,
+        "fuzz_dirs": fuzz_dirs, "fuzz_entries": fuzz_entries, "ratchet": ratchet,
     }
 
 
@@ -840,8 +839,11 @@ def cargo_metadata(r, ws_dir=".", no_deps=True, all_features=False):
     cmd = ["cargo", "metadata", "--format-version", "1"]
     if no_deps:
         cmd.append("--no-deps")
-    elif all_features:
-        cmd.append("--all-features")
+    else:
+        if (ROOT / ws_dir / "Cargo.lock").is_file():
+            cmd.append("--locked")
+        if all_features:
+            cmd.append("--all-features")
     try:
         out = subprocess.run(cmd, cwd=ROOT / ws_dir,
                              capture_output=True, text=True, check=True).stdout
@@ -912,7 +914,7 @@ def lint_enforced_without_ratchet(pkg_name, lint, root_manifest, meta, entries):
     return False
 
 
-def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir="."):
+def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=".", plan=None):
     try:
         lock = load_toml(LOCK) or {}
     except tomllib.TOMLDecodeError as e:
@@ -944,6 +946,7 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
         profile = load_toml(PROFILE) or {}
     except tomllib.TOMLDecodeError:
         profile = {}
+    old_ws_dir = ws_dir
     if old_profile is not None:
         try:
             old_p = tomllib.loads(old_profile)
@@ -959,6 +962,12 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
             old_checks = old_ad.get("checks", list(DEFAULT_CHECKS))
             if not isinstance(old_checks, list) or not all(isinstance(x, str) and x in CHECKS for x in old_checks):
                 raise ValueError("adoption.checks must list known checks")
+            old_ws = old_p.get("workspace", {})
+            if not isinstance(old_ws, dict):
+                raise ValueError("workspace must be a table")
+            raw_old_ws = old_ws.get("dir", ".")
+            if isinstance(raw_old_ws, str):
+                old_ws_dir = raw_old_ws.rstrip("/") or "."
             old_sets = old_p.get("feature_sets")
             if old_sets is None:
                 old_sets = [{"id": "default", "args": ""}]
@@ -995,9 +1004,34 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
                 if dropped_fs:
                     desc = ", ".join(f"{a or 'default'} ({o})" for a, o in sorted(dropped_fs))
                     r.fail("P02", f"feature_sets cannot drop existing configurations: {desc}")
+            if "fuzz" in old_checks and plan is not None:
+                old_fuzz_tbl = old_p.get("fuzz") if isinstance(old_p.get("fuzz"), dict) else {}
+                old_fuzz_dirs = [d.rstrip("/") for d in (old_fuzz_tbl.get("dirs") or []) if isinstance(d, str)]
+                old_fuzz_pairs = set()
+                for fd in old_fuzz_dirs:
+                    raw_fm = git("show", f"{base}:{fd}/Cargo.toml")
+                    if not raw_fm:
+                        continue
+                    try:
+                        fm_old = tomllib.loads(raw_fm)
+                    except tomllib.TOMLDecodeError:
+                        continue
+                    for b in fm_old.get("bin", []) if isinstance(fm_old.get("bin"), list) else []:
+                        if isinstance(b, dict) and isinstance(b.get("name"), str):
+                            old_fuzz_pairs.add((fd, b["name"]))
+                new_fuzz_pairs = {(e["dir"], e["target"]) for e in plan.get("fuzz_entries", [])}
+                dropped_fuzz = sorted(old_fuzz_pairs - new_fuzz_pairs)
+                unapproved_fuzz = [
+                    (d, t) for d, t in dropped_fuzz
+                    if not manifest_exception(entries or {}, f"fuzz-drop:{d}:{t}")
+                ]
+                if unapproved_fuzz:
+                    desc = ", ".join(f"{d}:{t}" for d, t in unapproved_fuzz)
+                    r.fail("P02", f'fuzz targets cannot be dropped without a manifest exception (rule = "P17", scope = "fuzz-drop:<dir>:<target>"): {desc}')
     rank = {"allow": 0, "warn": 1, "deny": 2, "forbid": 3}
     ws_cargo = ws_path("Cargo.toml", ws_dir)
-    old_cargo = git("show", f"{base}:{ws_cargo}")
+    old_ws_cargo = ws_path("Cargo.toml", old_ws_dir)
+    old_cargo = git("show", f"{base}:{old_ws_cargo}")
     if old_cargo and isinstance(root_manifest, dict):
         try:
             old_m = tomllib.loads(old_cargo)
@@ -1027,15 +1061,37 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
                                           f"keep the lint or register a lint-config exception for {name}")
     if meta and isinstance(root_manifest, dict):
         ws_lints = (root_manifest.get("workspace") or {}).get("lints") or {}
+        old_member_by_name = {}
+        if old_ws_dir != ws_dir:
+            old_files = git("ls-tree", "-r", "--name-only", base) or ""
+            for f in old_files.splitlines():
+                if f == "Cargo.toml" or f.endswith("/Cargo.toml"):
+                    raw_oc = git("show", f"{base}:{f}")
+                    if not raw_oc:
+                        continue
+                    try:
+                        om = tomllib.loads(raw_oc)
+                    except tomllib.TOMLDecodeError:
+                        continue
+                    pname = (om.get("package") or {}).get("name") if isinstance(om.get("package"), dict) else None
+                    if isinstance(pname, str):
+                        old_member_by_name[pname] = om
         for mpath, p in sorted(members(meta).items()):
             mwhere = rel(p["manifest_path"])
             if mwhere == ws_cargo:
                 continue
+            old_mm = None
             old_mc = git("show", f"{base}:{mwhere}")
-            if not old_mc:
+            if old_mc:
+                try:
+                    old_mm = tomllib.loads(old_mc)
+                except tomllib.TOMLDecodeError:
+                    old_mm = None
+            elif p["name"] in old_member_by_name:
+                old_mm = old_member_by_name[p["name"]]
+            if not old_mm:
                 continue
             try:
-                old_mm = tomllib.loads(old_mc)
                 new_mm = tomllib.loads(pathlib.Path(p["manifest_path"]).read_text(encoding="utf-8"))
             except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
                 continue
@@ -1122,7 +1178,7 @@ def check_lints(r, root_manifest, meta, entries, ws_dir="."):
         for lint, v in lints.items():
             if lint_level(v) == "allow":
                 name = lint if tool == "rust" else f"{tool}::{lint}"
-                scopes = {"workspace", ws_cargo} if is_ws else {ws_dir, ws_cargo}
+                scopes = {"workspace", ws_cargo, "Cargo.toml"} if is_ws else {ws_dir, ws_cargo, ".", "Cargo.toml"}
                 if not any(e["valid"] and e.get("kind") == "lint-config" and name in e["lints"]
                            and e.get("scope") in scopes for e in entries.values()):
                     r.fail("P04", f"{ws_cargo} {where}: {name} = \"allow\" needs a lint-config exception for {name} with scope in {sorted(scopes)}")
@@ -1211,12 +1267,22 @@ def check_cargo_config(r, entries, ws_dir="."):
             continue
         if not isinstance(ncfg, dict):
             continue
+        for top_key in sorted(set(ncfg) - NEXTEST_TOP_ALLOWED):
+            scope = f"nextest.{top_key}"
+            if not any(e["valid"] and e.get("kind") == "cargo-config" and e.get("scope") == scope for e in entries.values()):
+                r.fail("P05", f"{nf}: top-level `{top_key}` (such as experimental/scripts) can inject env or replace test execution; "
+                              f"remove it or register a cargo-config exception with scope = \"{scope}\"")
         profs = ncfg.get("profile") or {}
         if not isinstance(profs, dict):
             continue
         for pname, ptbl in profs.items():
             if not isinstance(ptbl, dict):
                 continue
+            if "scripts" in ptbl:
+                scope = f"nextest.profile.{pname}.scripts"
+                if not any(e["valid"] and e.get("kind") == "cargo-config" and e.get("scope") == scope for e in entries.values()):
+                    r.fail("P05", f"{nf}: [profile.{pname}] scripts can inject env or wrap test execution; "
+                                  f"remove it or register a cargo-config exception with scope = \"{scope}\"")
             if "default-filter" in ptbl:
                 scope = f"nextest.profile.{pname}.default-filter"
                 if not any(e["valid"] and e.get("kind") == "cargo-config" and e.get("scope") == scope for e in entries.values()):
@@ -1236,6 +1302,17 @@ def check_cargo_config(r, entries, ws_dir="."):
                 for ov in overrides:
                     if not isinstance(ov, dict):
                         continue
+                    if "scripts" in ov:
+                        scope = f"nextest.profile.{pname}.overrides.scripts"
+                        if not any(e["valid"] and e.get("kind") == "cargo-config" and e.get("scope") == scope for e in entries.values()):
+                            r.fail("P05", f"{nf}: [[profile.{pname}.overrides]] scripts can inject env or wrap test execution; "
+                                          f"remove it or register a cargo-config exception with scope = \"{scope}\"")
+                    st = ov.get("slow-timeout")
+                    if isinstance(st, dict) and st.get("on-timeout") == "pass":
+                        scope = f"nextest.profile.{pname}.overrides.slow-timeout.on-timeout"
+                        if not any(e["valid"] and e.get("kind") == "cargo-config" and e.get("scope") == scope for e in entries.values()):
+                            r.fail("P05", f"{nf}: [[profile.{pname}.overrides]] slow-timeout.on-timeout = \"pass\" turns timeouts into passes; "
+                                          f"remove it or register a cargo-config exception with scope = \"{scope}\"")
                     if "default-filter" in ov:
                         scope = f"nextest.profile.{pname}.overrides.default-filter"
                         if not any(e["valid"] and e.get("kind") == "cargo-config" and e.get("scope") == scope for e in entries.values()):
@@ -1317,7 +1394,11 @@ def check_toolchain(r, plan, meta, msrv_adopted=True, ws_dir="."):
         if ccfg is None:
             continue
         if "msrv" in ccfg:
-            r.fail("P06", f"{name}: do not duplicate `msrv` here; Cargo.toml rust-version and rust-policy.toml toolchain.msrv are authoritative")
+            c_msrv = str(ccfg["msrv"])
+            if VERSION2.fullmatch(c_msrv) and norm_version(c_msrv) == norm_version(plan["msrv"]):
+                r.warn("P06", f"{name}: `msrv` duplicates Cargo.toml rust-version ({plan['msrv']}); remove it so rust-version stays the single source of truth")
+            else:
+                r.fail("P06", f"{name}: `msrv` ({ccfg['msrv']!r}) diverges from toolchain.msrv ({plan['msrv']}); remove it from {name}")
         for key in ("disallowed-methods", "disallowed-types", "disallowed-macros"):
             if key not in ccfg:
                 continue
@@ -1550,7 +1631,7 @@ def feature_row_enables(p, args, required):
     return set(required) <= enabled
 
 
-def check_manifest_graph(r, root_manifest, meta, entries, ws_dir=".", fuzz_dirs=()):
+def check_manifest_graph(r, root_manifest, meta, entries, ws_dir=".", fuzz_dirs=(), fuzz_adopted=False):
     """P17 (always on): every crate that builds is a workspace member, dependency resolution is not
     overridden without an exception, build scripts live at package roots, and no pending snapshots are committed."""
     ws_cargo = ws_path("Cargo.toml", ws_dir)
@@ -1570,22 +1651,31 @@ def check_manifest_graph(r, root_manifest, meta, entries, ws_dir=".", fuzz_dirs=
                 exempt_exclude_dirs.append(ws_path(x.strip("/"), ws_dir))
         else:
             r.fail("P17", f"{ws_cargo}: [workspace] exclude = {x!r} takes code out of every check; register a manifest exception with scope \"workspace.exclude:{x}\"")
-    patch = root_manifest.get("patch")
-    if isinstance(patch, dict):
-        for source, deps in patch.items():
-            if isinstance(deps, dict):
-                for dep in deps:
-                    scope = f"patch:{source}:{dep}"
-                    if not manifest_exception(entries, scope):
-                        r.fail("P17", f"{ws_cargo}: [patch.{source}] {dep} overrides dependency resolution; "
-                                      f"register a manifest exception with scope \"{scope}\"")
-            elif not manifest_exception(entries, f"patch:{source}"):
-                r.fail("P17", f"{ws_cargo}: [patch.{source}] overrides dependency resolution")
-    elif patch is not None:
-        r.fail("P17", f"{ws_cargo}: [patch] overrides dependency resolution")
-    if "replace" in root_manifest and not manifest_exception(entries, "replace"):
-        r.fail("P17", f"{ws_cargo}: [replace] overrides dependency resolution; "
-                      "register a manifest exception with scope \"replace\"")
+    def check_overrides(manifest_label, mdata):
+        patch = mdata.get("patch")
+        if isinstance(patch, dict):
+            for source, deps in patch.items():
+                if isinstance(deps, dict):
+                    for dep in deps:
+                        scope = f"patch:{source}:{dep}"
+                        if not manifest_exception(entries, scope):
+                            r.fail("P17", f"{manifest_label}: [patch.{source}] {dep} overrides dependency resolution; "
+                                          f"register a manifest exception with scope \"{scope}\"")
+                elif not manifest_exception(entries, f"patch:{source}"):
+                    r.fail("P17", f"{manifest_label}: [patch.{source}] overrides dependency resolution")
+        elif patch is not None:
+            r.fail("P17", f"{manifest_label}: [patch] overrides dependency resolution")
+        if "replace" in mdata and not manifest_exception(entries, "replace"):
+            r.fail("P17", f"{manifest_label}: [replace] overrides dependency resolution; "
+                          "register a manifest exception with scope \"replace\"")
+    check_overrides(ws_cargo, root_manifest)
+    for fd in fuzz_dirs:
+        try:
+            fm = load_toml(f"{fd}/Cargo.toml")
+        except tomllib.TOMLDecodeError:
+            fm = None
+        if isinstance(fm, dict):
+            check_overrides(f"{fd}/Cargo.toml", fm)
     try:
         lock = load_toml(ws_lock) or {}
     except tomllib.TOMLDecodeError as e:
@@ -1601,15 +1691,16 @@ def check_manifest_graph(r, root_manifest, meta, entries, ws_dir=".", fuzz_dirs=
             if "custom-build" in set(t["kind"]) and rel(t["src_path"]) != (f"{path}/build.rs" if path != "." else "build.rs"):
                 r.fail("P17", f"{where}: the build script must be build.rs at the package root (code owners review it); found {rel(t['src_path'])}")
     member_manifests = {rel(p["manifest_path"]) for p in ms.values()}
+    exempt_fuzz_dirs = set(fuzz_dirs) if fuzz_adopted else set()
     for f in tracked("Cargo.toml", "*/Cargo.toml"):
         if f != ws_cargo and f not in member_manifests:
             parent = pathlib.PurePosixPath(f).parent.as_posix()
             covered = (manifest_exception(entries, f"nested:{parent}")
                        or any(in_scope(parent, d) for d in exempt_exclude_dirs)
-                       or any(in_scope(parent, d) for d in fuzz_dirs))
+                       or parent in exempt_fuzz_dirs)
             if not covered:
                 r.fail("P17", f"{f}: nested Cargo.toml is not a workspace member, so no check lints or tests it; "
-                              f"add it to [workspace] members, declare it under [fuzz] dirs, or register a manifest exception with scope \"nested:{parent}\"")
+                              f"add it to [workspace] members, adopt \"fuzz\" with [fuzz] dirs, or register a manifest exception with scope \"nested:{parent}\"")
 
 
 def check_manifest_targets(r, plan, meta, entries):
@@ -2193,6 +2284,9 @@ def check_codeowners(r, plan, meta=None):
         ws_deny = ws_path("deny.toml", ws_dir)
         if ws_deny in files or (ROOT / ws_deny).is_file():
             extra_protected.append("/" + ws_deny)
+    if (plan or {}).get("run_fuzz") == "true":
+        for fd in (plan or {}).get("fuzz_dirs", []):
+            extra_protected.append("/" + fd + "/")
     for pat in (*PROTECTED, *extra_protected):
         if pat in ("/CODEOWNERS", "/docs/CODEOWNERS", "/.github/CODEOWNERS") and pat.lstrip("/") != path:
             continue   # GitHub reads only the first of .github/, root and docs/; that one must be owned
@@ -2260,9 +2354,9 @@ def cmd_check(base):
         meta = cargo_metadata(r, ws_dir=ws_dir) if root_manifest is not None else None
         if root_manifest is None:
             r.fail("P03", f"{ws_cargo} is missing")
-    check_versions(r, base, root_manifest, meta, entries, ws_dir=ws_dir)
+    check_versions(r, base, root_manifest, meta, entries, ws_dir=ws_dir, plan=plan)
     if root_manifest is not None:
-        check_manifest_graph(r, root_manifest, meta, entries, ws_dir=ws_dir, fuzz_dirs=fuzz_dirs)
+        check_manifest_graph(r, root_manifest, meta, entries, ws_dir=ws_dir, fuzz_dirs=fuzz_dirs, fuzz_adopted=("fuzz" in adopted))
         if "clippy" in adopted:
             check_lints(r, root_manifest, meta, entries, ws_dir=ws_dir)
         if "clippy" in adopted or "test" in adopted:

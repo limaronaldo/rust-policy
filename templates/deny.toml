@@ -28,9 +28,11 @@ allow-wildcard-paths = true
 #   # Prefer pure-Rust TLS (rustls) over OpenSSL / platform native-tls.
 #   # { crate = "openssl-sys", reason = "use rustls instead of native OpenSSL" },
 #   # { crate = "native-tls", reason = "use rustls instead of platform native-tls" },
-#   # Avoid kitchen-sink Tokio features; enable only the features each crate uses.
-#   # { crate = "tokio", deny-features = ["full"], reason = "select explicit tokio features" },
 # ]
+# # Avoid kitchen-sink Tokio features; enable only the features each crate uses.
+# [[bans.features]]
+# crate = "tokio"
+# deny = ["full"]
 
 [sources]
 unknown-registry = "deny"

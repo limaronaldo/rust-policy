@@ -231,7 +231,7 @@ def render_profile(root, args, meta, ws_dir="."):
     nightly = f'nightly = "{args.nightly}"  # Miri only; pick a nightly that ships the miri component' if unsafe else \
         f'# nightly = "{args.nightly}"  # required once crates.unsafe_allowed is not empty'
     all_features = '\n[[feature_sets]]\nid = "all"\nargs = "--all-features"\n' if args.all_features else ""
-    workspace_section = f'\n[workspace]\ndir = "{ws_dir}"\n' if ws_dir != "." else ""
+    workspace_section = f"\n[workspace]\ndir = {json.dumps(ws_dir)}\n" if ws_dir != "." else ""
     out = kit.text("templates/rust-policy.toml")
     for k, v in {"{stable}": args.stable, "{msrv}": msrv, "{edition}": edition, "{nightly_line}": nightly,
                  "{libraries}": toml_list(libs), "{unsafe_allowed}": toml_list(unsafe),
@@ -425,6 +425,8 @@ def main():
     if new_profile:
         validate_creation_args(args)
         full = args.mode == "full"
+        if args.workspace_dir is not None and (args.workspace_dir.startswith("/") or args.workspace_dir.strip() == ""):
+            sys.exit(f"invalid --workspace-dir: {args.workspace_dir!r}")
         ws_dir = (args.workspace_dir or ".").rstrip("/") or "."
     else:
         existing_ad = existing.get("adoption", {})
@@ -435,8 +437,18 @@ def main():
         if not isinstance(existing_ws, dict):
             sys.exit("invalid rust-policy.toml: workspace must be a table")
         ws_dir = str(existing_ws.get("dir", ".")).rstrip("/") or "."
+        if args.workspace_dir is not None and args.workspace_dir.rstrip("/") != ws_dir:
+            log(f"note: ignoring --workspace-dir {args.workspace_dir!r}; existing rust-policy.toml sets workspace.dir = {ws_dir!r}")
     if ws_dir != "." and (not policy.REL_PATH.fullmatch(ws_dir) or "." in ws_dir.split("/") or ".." in ws_dir.split("/")):
         sys.exit(f"invalid --workspace-dir: {ws_dir!r}")
+    if ws_dir != ".":
+        cur = root
+        for part in ws_dir.split("/"):
+            cur = cur / part
+            if cur.is_symlink():
+                sys.exit(f"refusing symlinked --workspace-dir: {ws_dir!r}")
+        if not (root / ws_dir).resolve().is_relative_to(root.resolve()):
+            sys.exit(f"refusing --workspace-dir outside repository: {ws_dir!r}")
     if not (root / ws_rel("Cargo.toml", ws_dir)).is_file():
         sys.exit(f"{root} must have a Cargo.toml at {ws_rel('Cargo.toml', ws_dir)}")
     sha = args.policy_sha if args.policy_sha is not None else kit_sha()

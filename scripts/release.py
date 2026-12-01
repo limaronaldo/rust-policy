@@ -40,7 +40,7 @@ def main(argv):
             print(f"{src}: the BEGIN line must carry version {kit.VERSION}", file=sys.stderr)
             return 1
     guide_text = kit.text("guide/rust-guide.md")
-    if f"Revision {kit.GUIDE_VERSION}:" not in guide_text:
+    if not re.search(rf"(?m)^Revision {re.escape(kit.GUIDE_VERSION)}:", guide_text):
         print(f"guide/rust-guide.md: expected `Revision {kit.GUIDE_VERSION}:` to match guide/rules.toml", file=sys.stderr)
         return 1
     readme_text = kit.text("README.md")
@@ -48,7 +48,7 @@ def main(argv):
         print(f"README.md: expected `Version {kit.VERSION}, guide {kit.GUIDE_VERSION}.`", file=sys.stderr)
         return 1
     changelog_text = kit.text("CHANGELOG.md")
-    if f"## {kit.VERSION} " not in changelog_text:
+    if not re.search(rf"(?m)^## {re.escape(kit.VERSION)} ", changelog_text):
         print(f"CHANGELOG.md: missing heading for `## {kit.VERSION} `", file=sys.stderr)
         return 1
     if argv == ["--check"]:

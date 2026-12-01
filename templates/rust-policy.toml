@@ -39,11 +39,11 @@ unsafe_allowed = {unsafe_allowed}
 # [test]
 # runner = "nextest"
 
-# Standalone fuzz crate directories (add "fuzz" to adoption.checks + set toolchain.nightly to enable CI replay/nightly fuzzing).
+# Standalone fuzz crate directories (add "fuzz" to adoption.checks + set toolchain.nightly + add /fuzz/ to CODEOWNERS).
 # [fuzz]
 # dirs = ["fuzz"]
 # sanitizer = "address"   # "address" (default) or "none" (only when crates.unsafe_allowed is empty)
-# nightly_seconds = 600   # 60..=3600 seconds per target on scheduled runs
+# nightly_seconds = 600   # 60..=2700 seconds per target on scheduled runs
 
 # One clippy, test, MSRV and Miri job per feature set. args accepts only --no-default-features,
 # --all-features and --features=a,b. os accepts ubuntu-24.04 (default) and ubuntu-24.04-arm.

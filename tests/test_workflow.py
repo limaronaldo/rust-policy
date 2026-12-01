@@ -177,19 +177,24 @@ class Workflow(unittest.TestCase):
         self.assertEqual(fuzz_job["strategy"], {"fail-fast": False, "matrix": {"include": "${{ fromJSON(needs.plan.outputs.fuzz_matrix) }}"}})
         restore = next(s for s in fuzz_job["steps"] if s.get("uses", "").startswith("actions/cache/restore@"))
         self.assertIn("corpus", restore["with"]["path"])
+        self.assertIn("fuzz-corpus-v1-dir-${{ matrix.dir }}--target-${{ matrix.target }}--", restore["with"]["key"])
         fuzz_run = next(s for s in fuzz_job["steps"] if "check.sh fuzz" in s.get("run", ""))
-        self.assertIn("schedule", fuzz_run["env"].get("RUST_POLICY_CI_SCHEDULE", ""))
+        self.assertEqual(fuzz_run["env"].get("RUST_POLICY_CI_SCHEDULE"), "${{ github.event_name == 'schedule' && '1' || '0' }}")
         save = next(s for s in fuzz_job["steps"] if s.get("uses", "").startswith("actions/cache/save@"))
-        self.assertIn("schedule", save.get("if", ""))
-        self.assertIn("default_branch", save.get("if", ""))
+        self.assertEqual(
+            save.get("if"),
+            "${{ github.event_name == 'schedule' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}",
+        )
         upload = next(s for s in fuzz_job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
         self.assertEqual(upload.get("if"), "${{ failure() }}")
+        self.assertIn("strategy.job-index", upload["with"]["name"])
 
 
 class Gate(unittest.TestCase):
     def test_truth_table(self):
         cases = [
             ("all success, miri planned", {}, "true", "false", 0),
+            ("all success, fuzz planned", {}, "false", "true", 0),
             ("miri skipped as planned", {"miri": "skipped", "fuzz": "skipped"}, "false", "false", 0),
             ("miri skipped although planned", {"miri": "skipped", "fuzz": "skipped"}, "true", "false", 1),
             ("fuzz skipped although planned", {"miri": "skipped", "fuzz": "skipped"}, "false", "true", 1),
