@@ -214,8 +214,12 @@ def toml_list(items):
     return json.dumps(items)
 
 
-def render_profile(root, args, meta):
-    manifest = tomllib.loads((root / "Cargo.toml").read_text(encoding="utf-8"))
+def ws_rel(rel, ws_dir="."):
+    return rel if ws_dir in (".", "") else f"{ws_dir}/{rel}"
+
+
+def render_profile(root, args, meta, ws_dir="."):
+    manifest = tomllib.loads((root / ws_rel("Cargo.toml", ws_dir)).read_text(encoding="utf-8"))
     pkg = (manifest.get("workspace") or {}).get("package") or manifest.get("package") or {}
     msrv = args.msrv or pkg.get("rust-version")
     edition = args.edition or pkg.get("edition")
@@ -227,10 +231,11 @@ def render_profile(root, args, meta):
     nightly = f'nightly = "{args.nightly}"  # Miri only; pick a nightly that ships the miri component' if unsafe else \
         f'# nightly = "{args.nightly}"  # required once crates.unsafe_allowed is not empty'
     all_features = '\n[[feature_sets]]\nid = "all"\nargs = "--all-features"\n' if args.all_features else ""
+    workspace_section = f'\n[workspace]\ndir = "{ws_dir}"\n' if ws_dir != "." else ""
     out = kit.text("templates/rust-policy.toml")
     for k, v in {"{stable}": args.stable, "{msrv}": msrv, "{edition}": edition, "{nightly_line}": nightly,
                  "{libraries}": toml_list(libs), "{unsafe_allowed}": toml_list(unsafe),
-                 "{all_features}": all_features}.items():
+                 "{all_features}": all_features, "{workspace_section}": workspace_section}.items():
         out = out.replace(k, v)
     out = out.replace("{owners}", args.owners)
     checks = csv_values(args.checks, "--checks") if args.checks is not None else list(policy.CHECKS)
@@ -241,20 +246,21 @@ def render_profile(root, args, meta):
     return out, edition
 
 
-def cargo_edits(repo, meta):
-    root_text = repo.read("Cargo.toml")
+def cargo_edits(repo, meta, ws_dir="."):
+    ws_cargo = ws_rel("Cargo.toml", ws_dir)
+    root_text = repo.read(ws_cargo)
     manifest = tomllib.loads(root_text)
     todo = []
     if "workspace" in manifest:
         if "lints" not in manifest["workspace"]:
-            repo.write("Cargo.toml", root_text.rstrip("\n") + "\n" + BASELINE_WS, "add the [workspace.lints] baseline")
+            repo.write(ws_cargo, root_text.rstrip("\n") + "\n" + BASELINE_WS, "add the [workspace.lints] baseline")
         else:
             lints = manifest["workspace"]["lints"]
             for tool, lint, level in (("rust", "unsafe_op_in_unsafe_fn", "deny"),
                                       ("clippy", "undocumented_unsafe_blocks", "warn"),
                                       ("clippy", "allow_attributes_without_reason", "warn")):
                 if lint not in (lints.get(tool) or {}):
-                    todo.append(f'Cargo.toml: add {lint} = "{level}" under [workspace.lints.{tool}]')
+                    todo.append(f'{ws_cargo}: add {lint} = "{level}" under [workspace.lints.{tool}]')
         for path, p in members(repo.root, meta).items():
             rel = (pathlib.Path(path) / "Cargo.toml").as_posix() if path != "." else "Cargo.toml"
             text = repo.read(rel)
@@ -264,13 +270,13 @@ def cargo_edits(repo, meta):
             elif (m["lints"] or {}).get("workspace") is not True:
                 todo.append(f"{rel}: replace its [lints] table with `workspace = true` (Cargo refuses both)")
     elif "lints" not in manifest:
-        repo.write("Cargo.toml", root_text.rstrip("\n") + "\n" + BASELINE_PKG, "add the [lints] baseline")
+        repo.write(ws_cargo, root_text.rstrip("\n") + "\n" + BASELINE_PKG, "add the [lints] baseline")
     else:
         for tool, lint, level in (("rust", "unsafe_op_in_unsafe_fn", "deny"),
                                   ("clippy", "undocumented_unsafe_blocks", "warn"),
                                   ("clippy", "allow_attributes_without_reason", "warn")):
             if lint not in (manifest["lints"].get(tool) or {}):
-                todo.append(f'Cargo.toml: add {lint} = "{level}" under [lints.{tool}]')
+                todo.append(f'{ws_cargo}: add {lint} = "{level}" under [lints.{tool}]')
     return todo
 
 
@@ -335,8 +341,8 @@ def insert_inner_attr(src, attr):
     return f"{prefix}{head}\n{attr}\n{tail.lstrip(' \t')}"
 
 
-def manifest_forbids_unsafe(repo, path):
-    root_m = tomllib.loads(repo.read("Cargo.toml") or "")
+def manifest_forbids_unsafe(repo, path, ws_dir="."):
+    root_m = tomllib.loads(repo.read(ws_rel("Cargo.toml", ws_dir)) or "")
     ws_rust = ((root_m.get("workspace") or {}).get("lints") or {}).get("rust") or {}
     ws_forbids = policy.lint_level(ws_rust.get("unsafe_code")) == "forbid"
     rel = f"{path}/Cargo.toml" if path != "." else "Cargo.toml"
@@ -348,14 +354,14 @@ def manifest_forbids_unsafe(repo, path):
     return policy.lint_level(pkg_rust.get("unsafe_code")) == "forbid"
 
 
-def source_edits(repo, meta, profile_text, edit):
+def source_edits(repo, meta, profile_text, edit, ws_dir="."):
     prof = tomllib.loads(profile_text)
     crates = prof.get("crates") or {}
     unsafe = set(crates.get("unsafe_allowed") or [])
     libs = set(crates.get("libraries") or [])
     todo = []
     for path, p in sorted(members(repo.root, meta).items()):
-        forbids_via_manifest = manifest_forbids_unsafe(repo, path)
+        forbids_via_manifest = manifest_forbids_unsafe(repo, path, ws_dir=ws_dir)
         for t in p["targets"]:
             kinds = set(t["kind"])
             src = pathlib.Path(t["src_path"]).resolve().relative_to(repo.root.resolve()).as_posix()
@@ -396,13 +402,15 @@ def main():
     ap.add_argument("--checks", help="comma-separated checks for a new profile (default: all); existing profiles are preserved")
     ap.add_argument("--visibility", choices=("internal", "public"), default="internal",
                     help="repository visibility posture for new profiles (public enforces PR disclosure template and catch-all CODEOWNERS warning)")
+    ap.add_argument("--workspace-dir", default=None,
+                    help="relative subdirectory containing Cargo.toml for polyglot repositories (default: . or existing workspace.dir)")
     ap.add_argument("--no-reviewer", action="store_true", help="do not install the reviewer agents")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
     root = args.target.resolve()
-    if not (root / "Cargo.toml").is_file() or not (root / ".git").exists():
-        sys.exit(f"{root} must be a git checkout with a Cargo.toml at its root")
+    if not (root / ".git").exists():
+        sys.exit(f"{root} must be a git checkout")
     if not re.fullmatch(r"@[\w.-]+(/[\w.-]+)?", args.owners):
         sys.exit("--owners must look like @org/team or @user")
     if args.reviewers and not re.fullmatch(r"@[\w.-]+(/[\w.-]+)?", args.reviewers):
@@ -417,11 +425,20 @@ def main():
     if new_profile:
         validate_creation_args(args)
         full = args.mode == "full"
+        ws_dir = (args.workspace_dir or ".").rstrip("/") or "."
     else:
         existing_ad = existing.get("adoption", {})
         if not isinstance(existing_ad, dict):
             sys.exit("invalid rust-policy.toml: adoption must be a table")
         full = existing_ad.get("ci", "reusable") == "reusable"
+        existing_ws = existing.get("workspace", {})
+        if not isinstance(existing_ws, dict):
+            sys.exit("invalid rust-policy.toml: workspace must be a table")
+        ws_dir = str(existing_ws.get("dir", ".")).rstrip("/") or "."
+    if ws_dir != "." and (not policy.REL_PATH.fullmatch(ws_dir) or "." in ws_dir.split("/") or ".." in ws_dir.split("/")):
+        sys.exit(f"invalid --workspace-dir: {ws_dir!r}")
+    if not (root / ws_rel("Cargo.toml", ws_dir)).is_file():
+        sys.exit(f"{root} must have a Cargo.toml at {ws_rel('Cargo.toml', ws_dir)}")
     sha = args.policy_sha if args.policy_sha is not None else kit_sha()
     if sha is not None and (not re.fullmatch(r"[0-9a-f]{40}", sha) or sha == "0" * 40):
         sys.exit("--policy-sha must be a full, non-zero 40-hex commit SHA")
@@ -430,17 +447,17 @@ def main():
             sys.exit("full installation needs --policy-sha: this kit is not a clean git commit; no usable workflow pin is available")
         print("warning: source commit unavailable; pass --policy-sha to record release provenance (no reusable workflow in minimal mode)")
         sha = ""
-    meta = metadata(root)
+    meta = metadata(root / ws_dir)
     print(f"rust-policy {kit.VERSION} (guide {kit.GUIDE_VERSION}) -> {root}")
     if new_profile:   # computed first: it may stop the install before anything is written
-        profile, edition = render_profile(root, args, meta)
+        profile, edition = render_profile(root, args, meta, ws_dir=ws_dir)
     else:
         log("existing rust-policy.toml is authoritative; --mode, --checks, toolchains, --libraries and --all-features are creation defaults")
 
     policy.ROOT = root
     try:
         prof = tomllib.loads(profile)
-        for key in ("policy", "adoption", "toolchain", "crates", "build"):
+        for key in ("policy", "adoption", "workspace", "toolchain", "crates", "build", "test", "fuzz"):
             if key in prof and not isinstance(prof[key], dict):
                 raise policy.ProfileError([f"{key} must be a table"])
         plan = policy.validate_profile(prof)
@@ -470,7 +487,7 @@ def main():
         repo.write(dst, replace_block(repo.read(dst), kit.text(src), "<!-- BEGIN rust-policy", "<!-- END rust-policy -->", False),
                    "managed block")
     if not full:
-        return finish(repo, args, sha, profile, meta, minimal=True, optional=optional, has_blocks=has_blocks)
+        return finish(repo, args, sha, profile, meta, minimal=True, optional=optional, has_blocks=has_blocks, ws_dir=ws_dir)
     caller = kit.text(kit.CALLER_TEMPLATE)
     for k, v in {"{policy_repo}": kit.POLICY_REPO, "{policy_sha}": sha, "{version}": kit.VERSION,
                  "{default_branch}": json.dumps(branch)}.items():
@@ -497,19 +514,22 @@ def main():
     repo.write(".gitattributes", replace_block(repo.read(".gitattributes"), kit.text("templates/gitattributes.block"),
                                                "# BEGIN rust-policy", "# END rust-policy", True), "LF for managed files")
 
-    return finish(repo, args, sha, profile, meta, minimal=False, optional=optional, has_blocks=has_blocks)
+    return finish(repo, args, sha, profile, meta, minimal=False, optional=optional, has_blocks=has_blocks, ws_dir=ws_dir)
 
 
-def finish(repo, args, sha, profile, meta, minimal, optional, has_blocks):
+def finish(repo, args, sha, profile, meta, minimal, optional, has_blocks, ws_dir="."):
     root = repo.root
     edition = tomllib.loads(profile)["toolchain"]["edition"]
     if repo.read("rust-policy.toml") is None:
         repo.write("rust-policy.toml", profile, "project profile (review it)")
     stable = tomllib.loads(profile)["toolchain"]["stable"]
+    tc_dst = ws_rel("rust-toolchain.toml", ws_dir)
+    fmt_dst = ws_rel("rustfmt.toml", ws_dir)
+    clippy_dst = ws_rel("clippy.toml", ws_dir)
     project = {
-        "rust-toolchain.toml": f'[toolchain]\nchannel = "{stable}"\ncomponents = ["clippy", "rustfmt"]\nprofile = "minimal"\n',
-        "rustfmt.toml": kit.text("templates/rustfmt.toml").replace("{edition}", edition),
-        "clippy.toml": kit.text("templates/clippy.toml"),
+        tc_dst: f'[toolchain]\nchannel = "{stable}"\ncomponents = ["clippy", "rustfmt"]\nprofile = "minimal"\n',
+        fmt_dst: kit.text("templates/rustfmt.toml").replace("{edition}", edition),
+        clippy_dst: kit.text("templates/clippy.toml"),
         "deny.toml": kit.text("templates/deny.toml"),
         "docs/rust-policy/exceptions.toml": kit.text("templates/exceptions.toml"),
         "opencode.json": kit.text("templates/opencode.json"),
@@ -517,11 +537,12 @@ def finish(repo, args, sha, profile, meta, minimal, optional, has_blocks):
     }
     if minimal:   # the project's own harness owns everything else; only the register is needed
         project = {k: v for k, v in project.items()
-                   if k in ("docs/rust-policy/exceptions.toml", "rust-toolchain.toml", "deny.toml")}
+                   if k in ("docs/rust-policy/exceptions.toml", tc_dst, "deny.toml")}
     for dst, content in project.items():
         if repo.read(dst) is None and not (
-            (dst == "rustfmt.toml" and repo.read(".rustfmt.toml") is not None)
-            or (dst == "clippy.toml" and repo.read(".clippy.toml") is not None)
+            (dst == fmt_dst and (repo.read(ws_rel(".rustfmt.toml", ws_dir)) is not None or repo.read("rustfmt.toml") is not None or repo.read(".rustfmt.toml") is not None))
+            or (dst == clippy_dst and (repo.read(ws_rel(".clippy.toml", ws_dir)) is not None or repo.read("clippy.toml") is not None or repo.read(".clippy.toml") is not None))
+            or (dst == tc_dst and repo.read("rust-toolchain.toml") is not None)
         ):
             repo.write(dst, content, "project-owned starting point")
     if not minimal:
@@ -532,14 +553,14 @@ def finish(repo, args, sha, profile, meta, minimal, optional, has_blocks):
     owners = (tomllib.loads(profile).get("policy") or {}).get("owners")
     if owners != [args.owners]:
         print(f"  todo: rust-policy.toml policy.owners is {owners}; set it to [\"{args.owners}\"] to match CODEOWNERS")
-    todo = cargo_edits(repo, meta) if not minimal else \
-        ["Cargo.toml: lint tables are optional in minimal mode; check.sh forbids the three baseline lints on the command line"]
+    todo = cargo_edits(repo, meta, ws_dir=ws_dir) if not minimal else \
+        [f"{ws_rel('Cargo.toml', ws_dir)}: lint tables are optional in minimal mode; check.sh forbids the three baseline lints on the command line"]
     if minimal and not any(repo.read(p) is not None for p in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")):
         todo.append(".github/CODEOWNERS: add CODEOWNERS covering the policy surface for policy.owners (required by P16)")
     for path, p in members(root, meta).items():
         if not p.get("rust_version"):
             todo.append(f"{path}/Cargo.toml: declare rust-version (or rust-version.workspace = true)")
-    todo += source_edits(repo, meta, profile, args.edit_sources)
+    todo += source_edits(repo, meta, profile, args.edit_sources, ws_dir=ws_dir)
 
     files, blocks, caller_sum = kit.sums()
     installed_files = set(kit.MANAGED_FILES) | set(optional) | {p for p in kit.OPTIONAL_FILES if (root / p).is_file()}

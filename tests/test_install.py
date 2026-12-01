@@ -410,6 +410,40 @@ class Install(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         self.assertNotIn("src/main.rs: add #![forbid(unsafe_code)]", res.stdout)
 
+    def test_v140_polyglot_workspace_dir_install_and_conformance(self):
+        poly = pathlib.Path(self.tmp.name) / "polyglot"
+        (poly / "rust/src").mkdir(parents=True)
+        (poly / "rust/Cargo.toml").write_text(
+            '[package]\nname = "poly-app"\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.85"\n'
+        )
+        (poly / "rust/src/main.rs").write_text("fn main() {}\n")
+        (poly / "README.md").write_text("# Polyglot repo\n")
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=poly, check=True)
+        subprocess.run(["cargo", "generate-lockfile"], cwd=poly / "rust", check=True, capture_output=True)
+        subprocess.run(["git", "add", "-A"], cwd=poly, check=True)
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], cwd=poly, check=True)
+
+        res = subprocess.run(
+            [sys.executable, str(KIT / "scripts/install.py"), "--target", str(poly),
+             "--owners", "@org/core", "--policy-sha", "1" * 40, "--workspace-dir", "rust", "--edit-sources"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        prof = tomllib.loads((poly / "rust-policy.toml").read_text())
+        self.assertEqual(prof["workspace"]["dir"], "rust")
+        self.assertTrue((poly / "rust/rust-toolchain.toml").is_file())
+        self.assertTrue((poly / "rust/rustfmt.toml").is_file())
+        self.assertTrue((poly / "rust/clippy.toml").is_file())
+        self.assertTrue((poly / "deny.toml").is_file())
+
+        subprocess.run(["git", "add", "-A"], cwd=poly, check=True)
+        subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "adopt"], cwd=poly, check=True)
+        chk = subprocess.run(
+            [sys.executable, "-I", ".rust-policy/policy.py", "check"],
+            cwd=poly, capture_output=True, text=True,
+        )
+        self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

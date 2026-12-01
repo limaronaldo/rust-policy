@@ -17,6 +17,7 @@ class Orchestration(unittest.TestCase):
         (self.tmp / ".rust-policy").mkdir()
         shutil.copy2(KIT / "tools/check.sh", self.tmp / ".rust-policy/check.sh")
         self.plan = dict(toolchain="1.97.0", msrv="1.97", nightly="nightly-2026-10-01",
+                         workspace_dir=".", test_runner="cargo",
                          rustflags="", feature_args="--features=probe\n-", miri_args="-p core",
                          unsafe_args="-p ffi", safe_args="--exclude ffi", ratchet_packages="core",
                          **{"ratchet_allow:core": "-A missing_docs", "ratchet_allow:ffi": "",
@@ -25,9 +26,10 @@ class Orchestration(unittest.TestCase):
             self.plan["run_" + step] = "true" if step in ("miri", "ratchet") else "false"
         (self.tmp / ".rust-policy/policy.py").write_text('''import json, os, sys
 from pathlib import Path
+root = Path(__file__).resolve().parents[1]
 args = sys.argv[1:]
-with open("calls", "a") as f: f.write(json.dumps(["policy", *args]) + "\\n")
-p = json.loads(Path("plan.json").read_text())
+with open(root / "calls", "a") as f: f.write(json.dumps(["policy", *args]) + "\\n")
+p = json.loads((root / "plan.json").read_text())
 if args[0] == "get":
     if args[1] == p.get("fail_key"): sys.exit(7)
     if args[1] not in p: sys.exit(64)
@@ -40,13 +42,16 @@ elif args[0] == "check": sys.exit(p.get("check_status", 0))
             path = bin_dir / exe
             path.write_text('''#!/usr/bin/env python3
 import json, os, pathlib, sys
+root = pathlib.Path(os.environ["RP_TEST_ROOT"])
 exe = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
-with open("calls", "a") as f: f.write(json.dumps([exe, *args]) + "\\n")
-with open("envs", "a") as f: f.write(json.dumps({"exe": exe, "args": args, "env": dict(os.environ)}) + "\\n")
+with open(root / "calls", "a") as f: f.write(json.dumps([exe, *args]) + "\\n")
+with open(root / "envs", "a") as f: f.write(json.dumps({"exe": exe, "args": args, "cwd": os.getcwd(), "env": dict(os.environ)}) + "\\n")
 if exe == "rustc":
     print("release: " + os.environ.get("FAKE_RELEASE", "1.97.0-nightly" if any("nightly" in a for a in args) else "1.97.0"), flush=True)
     if os.environ.get("RUSTC_LONG_OUTPUT"): print("verbose tail\\n" * 100000)
+if exe == "cargo" and args[:2] == ["nextest", "--version"]:
+    sys.exit(int(os.environ.get("NEXTEST_MISSING", "0")))
 if exe == "cargo" and "metadata" in args:
     if os.environ.get("METADATA_FAIL"): sys.exit(7)
     if os.environ.get("FAKE_METADATA"):
@@ -59,7 +64,7 @@ if exe == "cargo" and "metadata" in args:
 if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STATUS", "0")))
 ''')
             path.chmod(0o755)
-        self.env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"])
+        self.env = dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"], RP_TEST_ROOT=str(self.tmp))
         self.env.pop("CI", None)
         self.env.pop("GITHUB_ACTIONS", None)
         self.env.pop("POLICY_BASE_REF", None)
@@ -370,6 +375,69 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
         res_direct = self.run_check("doc", "--", "--all-features")
         self.assertEqual(res_direct.returncode, 0, res_direct.stderr)
         self.assertTrue(any(c[:2] == ["cargo", "doc"] and "--all-features" in c for c in self.calls), self.calls)
+
+    def test_v140_proptest_sanitization_and_schedule_tier2(self):
+        self.env.update({
+            "TRYCMD": "overwrite",
+            "PROPTEST_CASES": "1",
+            "PROPTEST_MAX_SHRINK_ITERS": "0",
+            "PROPTEST_DISABLE_FAILURE_PERSISTENCE": "true",
+        })
+        res = self.run_check("test")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        test_envs = [e["env"] for e in self.envs if e["exe"] == "cargo" and "test" in e["args"]]
+        self.assertEqual(len(test_envs), 1, self.envs)
+        for var in ("TRYCMD", "PROPTEST_CASES", "PROPTEST_MAX_SHRINK_ITERS", "PROPTEST_DISABLE_FAILURE_PERSISTENCE"):
+            self.assertNotIn(var, test_envs[0])
+
+        # Tier-2 schedule depth sets PROPTEST_CASES=20000
+        self.env.update({
+            "RUST_POLICY_CI_SCHEDULE": "1",
+            "GITHUB_ACTIONS": "true",
+            "GITHUB_EVENT_NAME": "schedule",
+            "PROPTEST_CASES": "1",
+        })
+        res_sched = self.run_check("test")
+        self.assertEqual(res_sched.returncode, 0, res_sched.stderr)
+        sched_envs = [e["env"] for e in self.envs if e["exe"] == "cargo" and "test" in e["args"]]
+        self.assertEqual(sched_envs[0].get("PROPTEST_CASES"), "20000")
+
+    def test_v140_miri_proptest_forward_and_tree_borrows(self):
+        res = self.run_check("miri")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        miri_envs = [e for e in self.envs if e["exe"] == "cargo" and "miri" in e["args"]]
+        self.assertEqual(len(miri_envs), 1, miri_envs)
+        self.assertEqual(miri_envs[0]["env"].get("PROPTEST_DISABLE_FAILURE_PERSISTENCE"), "true")
+        self.assertIn("-Zmiri-env-forward=PROPTEST_DISABLE_FAILURE_PERSISTENCE", miri_envs[0]["env"].get("MIRIFLAGS", ""))
+
+        self.env["MIRI_TREE_BORROWS"] = "1"
+        res2 = self.run_check("miri")
+        self.assertEqual(res2.returncode, 0, res2.stderr)
+        miri_envs2 = [e for e in self.envs if e["exe"] == "cargo" and "miri" in e["args"]]
+        self.assertEqual(len(miri_envs2), 2, miri_envs2)
+        self.assertIn("-Zmiri-tree-borrows", miri_envs2[1]["env"].get("MIRIFLAGS", ""))
+        self.assertIn("-Zmiri-strict-provenance", miri_envs2[1]["env"].get("MIRIFLAGS", ""))
+
+    def test_v140_nextest_runner_and_polyglot_workspace_dir(self):
+        self.plan["test_runner"] = "nextest"
+        res = self.run_check("test")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(["cargo", "nextest", "run", "--workspace", "--locked"], self.calls)
+        self.assertIn(["cargo", "test", "--workspace", "--doc", "--locked"], self.calls)
+
+        self.env["NEXTEST_MISSING"] = "1"
+        res_miss = self.run_check("test")
+        self.assertNotEqual(res_miss.returncode, 0)
+        self.env.pop("NEXTEST_MISSING")
+
+        # Polyglot workspace_dir changes cwd for cargo commands
+        (self.tmp / "rust").mkdir()
+        self.plan["workspace_dir"] = "rust"
+        self.plan["test_runner"] = "cargo"
+        res_ws = self.run_check("test")
+        self.assertEqual(res_ws.returncode, 0, res_ws.stderr)
+        cargo_rec = next(e for e in self.envs if e["exe"] == "cargo" and "test" in e["args"])
+        self.assertEqual(pathlib.Path(cargo_rec["cwd"]).resolve(), (self.tmp / "rust").resolve())
 
 
 if __name__ == "__main__":

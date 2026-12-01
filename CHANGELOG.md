@@ -1,5 +1,32 @@
 # Changelog
 
+## 1.4.0 (2026-11-30)
+
+Polyglot workspaces, mechanical Functional Core enforcement, first-class fuzz/nextest/proptest support, Tier-2 nightly depth, and Modern Rust Architecture guidance. Guide advances from `1.3.0` to `1.4.0`.
+
+- Polyglot workspace support (`tools/policy.py`, `tools/check.sh`, `.github/workflows/rust-ci.yml`, `scripts/install.py`):
+  - Add optional `[workspace] dir = "rust"` in `rust-policy.toml` (and `--workspace-dir` in `install.py`) so polyglot repositories with a Rust workspace in a subdirectory can adopt `rust-policy` without reorganizing. `Swatinem/rust-cache` receives `workspaces: ${{ needs.plan.outputs.workspace_dir }}`, and `P16` protects `ws_dir/deny.toml` when present.
+- Mechanical Functional Core boundary (`tools/policy.py`, `P07`):
+  - Add optional `[crates] pure = [...]` in `rust-policy.toml`. `P07` inspects the transitive normal/build dependency graph via `cargo metadata` and fails if any pure crate pulls in forbidden I/O or async runtime crates (`tokio`, `async-std`, `smol`, `reqwest`, `sqlx`, `diesel`, `axum`, `actix-web`, `tonic`, `hyper`, `ureq`, `postgres`, `rusqlite`).
+- First-class `[fuzz]` and `nextest` support (`tools/policy.py`, `tools/check.sh`, `.github/workflows/rust-ci.yml`, `templates/CODEOWNERS.block`):
+  - Add optional `[fuzz] dirs = [...]` in `rust-policy.toml`, exempting declared fuzz crate manifests from 180-day `nested:` exceptions in `P17` while keeping them under policy-owner review via `rust-policy.toml`.
+  - Add `nextest.toml` to `PROTECTED` / `PROBES` (`P16`) and `templates/CODEOWNERS.block`, and validate tracked `nextest.toml` / `.config/nextest.toml` in `P05` (forbidding `default-filter` and `retries > 0` without a `cargo-config` exception).
+  - Add optional `[test] runner = "cargo" | "nextest"`. When `"nextest"`, `check.sh test` runs `cargo nextest run --workspace --locked` followed by `cargo test --workspace --doc --locked` (retaining the ignored-doctest guard), and `rust-ci.yml` installs `cargo-nextest` automatically.
+- Static hardening & Tier-2 CI depth (`tools/policy.py`, `tools/check.sh`, `.github/workflows/rust-ci.yml`):
+  - `P06`: validate `clippy.toml` / `.clippy.toml` (`disallowed-methods`/`disallowed-types`/`disallowed-macros` must each carry a non-empty `reason`; reject duplicate `msrv` key).
+  - `P15`: add `issue_comment` to `PRIVILEGED_TRIGGERS` alongside `pull_request_target` and `workflow_run`.
+  - `P17`: reject committed pending snapshot files (`*.snap.new`, `*.pending-snap`).
+  - `tools/check.sh`: sanitize `TRYCMD`, `PROPTEST_CASES`, `PROPTEST_MAX_SHRINK_ITERS` and `PROPTEST_DISABLE_FAILURE_PERSISTENCE`; forward `PROPTEST_DISABLE_FAILURE_PERSISTENCE=true` into Miri via `MIRIFLAGS=-Zmiri-env-forward=PROPTEST_DISABLE_FAILURE_PERSISTENCE`; support optional dual-pass Miri Tree Borrows + strict provenance when `MIRI_TREE_BORROWS=1`.
+  - `.github/workflows/rust-ci.yml`: activate Tier-2 depth on `schedule` runs (`PROPTEST_CASES=20000` and `MIRI_TREE_BORROWS=1`).
+- Guide, templates & release integrity (`guide/rust-guide.md`, `guide/rules.toml`, `templates/*`, `scripts/release.py`):
+  - Guide `1.4.0`: add Modern Rust Architectures table and crate-boundary guidance in Section 2 (Functional Core / Imperative Shell & Sans-I/O, Vertical Slice, Tokio Actor Model, DOD/Arenas, Pragmatic Multi-Adapter + `deny.toml` `wrappers` ACL, type-driven invariants, algebraic `proptest`), Edition 2024 ergonomics (`async || {}`, `let` chains at 1.88+ MSRV), and crates.io OIDC Trusted Publishing in Section 13.
+  - `templates/clippy.toml`: enable `allow-{unwrap,expect,panic,indexing-slicing,dbg,print}-in-tests = true` by default; `templates/deny.toml`: add commented opt-in ACL `wrappers`, `openssl-sys`/`native-tls` and `tokio/full` guardrails; `templates/AGENTS.block.md` & `templates/CLAUDE.block.md`: bump to `1.4.0` with Done criteria, objective Stop Rule, expanded blind-bless prohibition, and literal placeholder secrets rule.
+  - `scripts/release.py`: enforce cross-file version synchronization across `VERSION`, `guide/rules.toml`, `guide/rust-guide.md`, `templates/AGENTS.block.md`, `templates/CLAUDE.block.md`, `README.md`, and `CHANGELOG.md`.
+
+## 1.3.2 (2026-11-24)
+
+Pin `cargo-deny` to `0.20.2` in `.github/workflows/rust-ci.yml` and `tools/check.sh`, and switch `POLICY_REPO` to `limaronaldo/rust-policy`. Guide stays at `1.3.0`.
+
 ## 1.3.1 (2026-11-23)
 
 Patch hardening closing all four residual findings (`R-01`–`R-04`) from the independent `claude-fable-5-2` (`medium`) sign-off review of `1.3.0`. Guide stays at `1.3.0`.

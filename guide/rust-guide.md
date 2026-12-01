@@ -1,8 +1,8 @@
 # Rust Super Guide
 
-30 October 2026 · @Consultor
+30 November 2026 · @Consultor
 
-Revision 1.3.0: adds M34 (human domain-owner verification of soundness-critical code and safety prose) and Section 15 (human-first governance for agent- and LLM-assisted changes, cross-model adversarial review, deterministic Clippy rules, red-green evidence and snapshot discipline). Revision 1.2.1 added stable MUST rule ids (M01 to M33) and corrected two lint behaviors after testing on Rust 1.97. Revision 1.2 merged technical revision 1.1 with the adoption guidance, MUST matrix and remote-operation rule of the previous edition.
+Revision 1.4.0: adds idiomatic Rust architecture patterns and mechanical crate-boundary guidance (Functional Core / Imperative Shell and Sans-I/O, Vertical Slice, Tokio Actor Model, Data-Oriented Design / Arenas, Pragmatic Multi-Adapter + `deny.toml` `wrappers` ACL, algebraic property testing), Edition 2024 ergonomics (`async || {}` closures, `let` chains in 1.88+ MSRV), and crates.io OIDC Trusted Publishing. Revision 1.3.0 added M34 (human domain-owner verification of soundness-critical code and safety prose) and Section 15 (human-first governance for agent- and LLM-assisted changes). Revision 1.2.1 added stable MUST rule ids (M01 to M33) and corrected two lint behaviors after testing on Rust 1.97. Revision 1.2 merged technical revision 1.1 with the adoption guidance, MUST matrix and remote-operation rule of the previous edition.
 
 ## 1. Introduction
 
@@ -117,6 +117,21 @@ Each MUST below has a stable id, names where it applies, what checks it and how 
 ## 2. Code organization
 
 Organize code around cohesive responsibilities and a deliberate public API. The layout and import rules below are project conventions, inspired by Google and Microsoft; Rust also supports other layouts.
+
+### Idiomatic Rust architectures and crate boundaries
+
+Prefer architectures that work with the borrow checker, the type system and explicit I/O instead of translating OO layered frameworks (deep mock-heavy traits, thin pass-through DTO layers, or runtime architecture tests) directly into Rust.
+
+| Pattern | Core idea | When it shines in Rust |
+| --- | --- | --- |
+| **Functional Core, Imperative Shell (and Sans-I/O)** | Keep domain/protocol decisions in a pure, synchronous crate (`data -> Result<Vec<Effect>, Error>`); execute I/O in a thin outer shell. | Eliminates artificial async repository traits and mocks; core runs directly under `proptest`, `cargo-fuzz` and Miri. Enforce the boundary mechanically with `[crates] pure = [...]` in `rust-policy.toml` (P07). |
+| **Vertical Slice / Modular Monolith** | Organize features by business capability with `pub(crate)` or workspace crate boundaries instead of horizontal technical layers. | Keeps cohesion high without four layers of boilerplate mappers in web/API services. |
+| **Actor Model (Tokio + channels)** | Give each mutable state a single owning task reached via bounded `mpsc`/`oneshot` channels. | Replaces shared `Arc<Mutex<T>>` graphs, preventing lock contention, deadlocks and guards held across `.await`. |
+| **Data-Oriented Design & Arenas** | Store nodes in contiguous vectors referenced by typed indices/handles instead of cyclic pointers. | Avoids `Rc<RefCell<T>>` lifetime fights in graphs, ASTs, planners and engines while improving cache locality. |
+| **Pragmatic Multi-Adapter (2–3+ crates + ACL)** | Enforce a strict Cargo Workspace DAG (`common`, `domain`, `adapters/*`, `app`) where each external SDK lives only in its adapter crate. | Compile-time architecture enforcement replaces runtime ArchUnit checks; pair with `cargo-deny` `[bans] deny = [{ crate = "sdk", wrappers = ["adapter-sdk"] }]` to block SDK leakage across the workspace. |
+
+- **SHOULD** encode domain invariants in types ("parse, don't validate": newtypes, enums, typestate transitions) and structured error enums (`thiserror`) so callers match on variants rather than parsing error strings.
+- **SHOULD** prefer algebraic property tests (`proptest` verifying linearity, round-trips, idempotence, and state-machine invariants) on pure cores alongside example-based tests, because high line coverage alone does not catch formula or boundary bugs.
 
 ### Crates and features
 
@@ -722,11 +737,12 @@ fn main() -> Result<(), &'static str> {
 - **MUST** review and record new direct dependencies, including their purpose, maintenance, licenses, enabled features and security implications. **SHOULD** extend the review to transitives according to risk, especially build scripts, proc macros and unsafe or native code. ANSSI requires tracked validation of direct dependencies and recommends it for all dependencies. [ANSSI: libraries](https://anssi-fr.github.io/rust-guide/libraries.html).
 - **MUST**, under this guide's CI policy, check the resolved graph for known advisories with `cargo audit` or an equivalent maintained check, and track justified exceptions and update decisions. A clean advisory scan is not a source-code audit or evidence that no vulnerabilities exist. [RustSec: tooling](https://rustsec.org/).
 - **SHOULD** automate license, source and dependency restrictions with `cargo deny`. **MAY** use `cargo vet` to check whether dependency versions are covered by audits from trusted reviewers, with explicit criteria and exceptions. It records and evaluates review evidence; it does not perform a complete security review automatically. [cargo-deny](https://embarkstudios.github.io/cargo-deny/), [cargo-vet](https://mozilla.github.io/cargo-vet/).
-- **SHOULD** minimize unnecessary dependencies and enabled features, while accounting for the cost of maintaining replacement code.
+- **SHOULD** minimize unnecessary dependencies and enabled features, while accounting for the cost of maintaining replacement code. When isolating external SDKs or banning risky crates (such as native OpenSSL or kitchen-sink `tokio/full`), enforce the restriction mechanically in `deny.toml` (`wrappers`, `deny-features`, `bans.deny`).
+- **SHOULD**, when publishing crates to crates.io from CI, prefer **crates.io OIDC Trusted Publishing** over long-lived `CARGO_REGISTRY_TOKEN` repository secrets.
 
 ### Toolchain
 
-- **MUST** declare and test the supported minimum Rust version (`rust-version`) and edition. These examples target Rust 1.85 or newer and edition 2024; that baseline is not a claim about today's latest release. Tool versions and dependency MSRVs can change independently. [Cargo: Rust version](https://doc.rust-lang.org/cargo/reference/rust-version.html).
+- **MUST** declare and test the supported minimum Rust version (`rust-version`) and edition. These examples target Rust 1.85 or newer and edition 2024 (which introduces `async || {}` closures and `gen` reservation; newer ergonomics such as `let` chains require Rust 1.88+ MSRV). That baseline is not a claim about today's latest release; tool versions and dependency MSRVs can change independently. [Cargo: Rust version](https://doc.rust-lang.org/cargo/reference/rust-version.html).
 - **SHOULD** use an explicitly selected stable release for ordinary production builds, update it deliberately, and record the compiler, target and relevant tools for reproducibility. ANSSI prescribes stable in its secure-development profile; a specialized environment may impose a particular approved toolchain instead. Run nightly-only analysis separately, using an explicit override. `rustfmt` itself is available on stable; only selected unstable options require nightly. [ANSSI: development environment](https://anssi-fr.github.io/rust-guide/devenv.html), [rustup: overrides](https://rust-lang.github.io/rustup/overrides.html).
 - **MUST** justify unstable features against the owning repository's actual policy and supported targets. Chromium, Android and Fuchsia exceptions belong to those projects and are not general exceptions for unrelated code.
 - **MUST** review automated fixes before committing them and rerun the affected checks.
@@ -979,6 +995,8 @@ Supplementary sources in the original compilation are useful for their own audie
 **Version 1.2.1** adds stable ids M01 to M33 to the MUST matrix, so tools, exception records and reviews can cite a rule. Two statements were corrected after testing on Rust 1.97.0 and Clippy 0.1.97: `allow_attributes_without_reason` also flags `#[expect]` without a reason (1.2 said it did not), and an unknown lint name in a Cargo `[lints]` table does not fail `-D warnings` (1.2 said it did). The dependency row now names `cargo deny check` as an equivalent advisory check.
 
 **Version 1.3.0** adds `M34` (human domain-owner verification of soundness-critical code and safety prose) and Section 15 (Changes authored with agents and LLMs), establishing human-first documentation, full-diff human accountability, cross-model advisory review, deterministic `clippy.toml` rules (`disallowed-methods`/`disallowed-types`), red-green regression evidence and snapshot inspection discipline.
+
+**Version 1.4.0** adds idiomatic Rust architecture guidance in Section 2 (Functional Core / Imperative Shell and Sans-I/O backed by `crates.pure`, Vertical Slice, Tokio Actor Model, Data-Oriented Design / Arenas, Pragmatic Multi-Adapter workspaces with `deny.toml` `wrappers` ACLs, type-driven invariants, and algebraic property tests), Edition 2024 MSRV ergonomics notes (`async || {}`, `let` chains at 1.88+), and crates.io OIDC Trusted Publishing guidance in Section 13.
 
 ### Verification
 

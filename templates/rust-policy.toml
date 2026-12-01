@@ -14,7 +14,7 @@ owners = ["{owners}"]   # code owners of the policy surface; CODEOWNERS must nam
 # visibility: "internal" (default) or "public" (OSS posture: enforces Human-owned PR template via P12 and catch-all CODEOWNERS warning via P16).
 # checks: what the gate enforces now. The list may only grow (P02); conformance always runs.
 {adoption}
-
+{workspace_section}
 [toolchain]
 stable = "{stable}"    # build, lint and format toolchain; must equal rust-toolchain.toml; never lowered
 msrv = "{msrv}"        # must equal rust-version in every manifest; CI checks the build on it
@@ -28,11 +28,20 @@ libraries = {libraries}
 # and CI runs Miri on these crates with the nightly above.
 unsafe_allowed = {unsafe_allowed}
 # critical = ["crates/crypto"]  # optional: additional soundness-critical crates covered by policy.unsafe_owners (P16/M34)
+# pure = ["crates/core"]        # optional: Functional Core / Sans-I/O crates forbidden from depending on I/O/runtime crates (P07)
 
 # Extra compiler flags for every check, audited here because .cargo/config.toml rustflags are ignored.
 # Accepted: --cfg=name, -Ctarget-cpu=x, -Ctarget-feature=+x.
 # [build]
 # rustflags = ["--cfg=tokio_unstable"]
+
+# Test runner selection: "cargo" (default) or "nextest" (runs `cargo nextest run` + `cargo test --doc`).
+# [test]
+# runner = "nextest"
+
+# Standalone fuzz crate directories (exempted from P17 nested-manifest exceptions while keeping policy-owner review here).
+# [fuzz]
+# dirs = ["fuzz"]
 
 # One clippy, test, MSRV and Miri job per feature set. args accepts only --no-default-features,
 # --all-features and --features=a,b. os accepts ubuntu-24.04 (default) and ubuntu-24.04-arm.

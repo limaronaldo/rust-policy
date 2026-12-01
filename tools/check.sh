@@ -11,7 +11,8 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-POLICY=(python3 -I .rust-policy/policy.py)
+ROOT="$(pwd)"
+POLICY=(python3 -I "$ROOT/.rust-policy/policy.py")
 if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
   echo "rust-policy: python3 3.11 or newer is required (tomllib)" >&2
   exit 64
@@ -55,12 +56,20 @@ while IFS= read -r _rp_var; do
 done < <(compgen -v CARGO_ || true)
 unset -v _rp_var
 RUSTFLAGS="$("${POLICY[@]}" get rustflags)" || exit 1
+WS_DIR="$("${POLICY[@]}" get workspace_dir)" || exit 1
 export RUSTFLAGS RUSTDOCFLAGS=""
 # The log checks below read plain text; colored output and non-C locales would hide what they look for.
 export CARGO_TERM_COLOR=never LC_ALL=C
-# Snapshot runners must not silently bless or force-pass local evidence.
-unset -v INSTA_FORCE_PASS TRYBUILD UPDATE_EXPECT
+# Snapshot and property-test runners must not silently bless or weaken local/PR evidence.
+unset -v INSTA_FORCE_PASS TRYBUILD TRYCMD UPDATE_EXPECT
 export INSTA_UPDATE=no
+if [ "${RUST_POLICY_CI_SCHEDULE:-0}" = "1" ] && [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${GITHUB_EVENT_NAME:-}" = "schedule" ]; then
+  export PROPTEST_CASES=20000
+  unset -v PROPTEST_MAX_SHRINK_ITERS PROPTEST_DISABLE_FAILURE_PERSISTENCE
+else
+  unset -v PROPTEST_CASES PROPTEST_MAX_SHRINK_ITERS PROPTEST_DISABLE_FAILURE_PERSISTENCE
+fi
+cd "$ROOT/$WS_DIR"
 
 note() { printf 'rust-policy: %s\n' "$*" >&2; }
 
@@ -220,9 +229,20 @@ run_clippy() {
 
 run_test() {
   assert_toolchain || return 1
-  local log status=0
+  local log status=0 runner
+  runner="$(profile test_runner)" || return 1
   log="$(mktemp)" || return 1
-  cargo test --workspace --locked ${extra[@]+"${extra[@]}"} 2>&1 | tee "$log" || status=$?
+  if [ "$runner" = "nextest" ]; then
+    if ! cargo nextest --version >/dev/null 2>&1; then
+      note "cargo-nextest is not installed (cargo install --locked cargo-nextest)"
+      rm -f "$log"
+      return 1
+    fi
+    cargo nextest run --workspace --locked ${extra[@]+"${extra[@]}"} || status=$?
+    cargo test --workspace --doc --locked ${extra[@]+"${extra[@]}"} 2>&1 | tee "$log" || status=$?
+  else
+    cargo test --workspace --locked ${extra[@]+"${extra[@]}"} 2>&1 | tee "$log" || status=$?
+  fi
   # Doctest lines look like: "test src/lib.rs - parse (line 12) ... ignored" (M26: use no_run instead).
   if grep -Eq '^test .+ \(line [0-9]+\)( - compile)? \.\.\. ignored' "$log"; then
     note "ignored doctests give no evidence; use no_run for examples that need an external environment"
@@ -261,7 +281,7 @@ run_deny() {
 }
 
 run_miri() {
-  local n pkgs=() selected pkg status=0 verbose
+  local n pkgs=() selected pkg status=0 verbose miri_flags
   selected="$(profile miri_args)" || return 1
   read -r -a pkgs <<<"$selected"
   if [ ${#pkgs[@]} -eq 0 ]; then
@@ -274,11 +294,18 @@ run_miri() {
     return 1
   fi
   load_workspace || return 1
+  miri_flags="-Zmiri-env-forward=PROPTEST_DISABLE_FAILURE_PERSISTENCE"
   # Tests Miri cannot run use #[cfg_attr(miri, ignore = "reason")].
   for pkg in ${pkgs[@]+"${pkgs[@]}"}; do
     [ "$pkg" = -p ] && continue
     select_package_features "$pkg" || return 1
-    cargo "+$n" miri test --locked -p "$pkg" ${qualified_extra[@]+"${qualified_extra[@]}"} || status=$?
+    PROPTEST_DISABLE_FAILURE_PERSISTENCE=true MIRIFLAGS="$miri_flags" \
+      cargo "+$n" miri test --locked -p "$pkg" ${qualified_extra[@]+"${qualified_extra[@]}"} || status=$?
+    if [ "${MIRI_TREE_BORROWS:-0}" = "1" ]; then
+      PROPTEST_DISABLE_FAILURE_PERSISTENCE=true \
+        MIRIFLAGS="$miri_flags -Zmiri-tree-borrows -Zmiri-strict-provenance" \
+        cargo "+$n" miri test --locked -p "$pkg" ${qualified_extra[@]+"${qualified_extra[@]}"} || status=$?
+    fi
   done
   return "$status"
 }

@@ -156,6 +156,20 @@ class Workflow(unittest.TestCase):
                 self.assertIn("POLICY_FILE_SUMS", last.get("run", ""))
                 self.assertIn("sha256sum --check --strict", last.get("run", ""))
 
+    def test_v140_plan_outputs_polyglot_cache_nextest_and_schedule_tier2(self):
+        plan_out = JOBS["plan"]["outputs"]
+        self.assertIn("workspace_dir", plan_out)
+        self.assertIn("test_runner", plan_out)
+        for name in ("clippy", "test", "doc", "msrv", "ratchet"):
+            cache = next(s for s in JOBS[name]["steps"] if s.get("uses", "").startswith("Swatinem/rust-cache@"))
+            self.assertEqual(cache["with"].get("workspaces"), "${{ needs.plan.outputs.workspace_dir }}", name)
+        nextest_step = next(s for s in JOBS["test"]["steps"] if s.get("name") == "Install cargo-nextest")
+        self.assertEqual(nextest_step.get("if"), "${{ needs.plan.outputs.test_runner == 'nextest' }}")
+        test_step = next(s for s in JOBS["test"]["steps"] if "check.sh test" in s.get("run", ""))
+        self.assertIn("schedule", test_step["env"].get("RUST_POLICY_CI_SCHEDULE", ""))
+        miri_step = next(s for s in JOBS["miri"]["steps"] if "check.sh miri" in s.get("run", ""))
+        self.assertIn("schedule", miri_step["env"].get("MIRI_TREE_BORROWS", ""))
+
 
 class Gate(unittest.TestCase):
     def test_truth_table(self):
