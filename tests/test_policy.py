@@ -1455,6 +1455,33 @@ class SecurityRegressions(unittest.TestCase):
         self.assertEqual(rc_drop, 1, out_drop)
         self.assertIn("error: P02", out_drop)
         self.assertIn("fuzz:fuzz_codec", out_drop)
+
+        # Dropping multiple fuzz targets requires an exception for EACH dropped target
+        orig_exc = (r_fz / "docs/rust-policy/exceptions.toml").read_text()
+        edit(r_fz, "fuzz/Cargo.toml", lambda _: (
+            '[package]\nname = "fuzz-pkg"\nversion = "0.0.0"\nedition = "2024"\n\n'
+            '[[bin]]\nname = "fuzz_a"\npath = "fuzz_targets/fuzz_codec.rs"\n\n'
+            '[[bin]]\nname = "fuzz_b"\npath = "fuzz_targets/fuzz_codec.rs"\n\n'
+            '[[bin]]\nname = "fuzz_keep"\npath = "fuzz_targets/fuzz_codec.rs"\n'
+        ))
+        commit(r_fz, "base with three fuzz targets")
+        edit(r_fz, "fuzz/Cargo.toml", lambda _: (
+            '[package]\nname = "fuzz-pkg"\nversion = "0.0.0"\nedition = "2024"\n\n'
+            '[[bin]]\nname = "fuzz_keep"\npath = "fuzz_targets/fuzz_codec.rs"\n'
+        ))
+        edit(r_fz, "docs/rust-policy/exceptions.toml", lambda t: t + exc("EXC-0101", "manifest", "P17", "fuzz-drop:fuzz:fuzz_a"))
+        rc_part, out_part = self.run_check(r_fz, "--base", "HEAD^1")
+        self.assertEqual(rc_part, 1, out_part)
+        self.assertIn("error: P02", out_part)
+        self.assertIn("fuzz:fuzz_b", out_part)
+        self.assertNotIn("fuzz:fuzz_a", out_part)
+
+        edit(r_fz, "docs/rust-policy/exceptions.toml", lambda t: t + exc("EXC-0102", "manifest", "P17", "fuzz-drop:fuzz:fuzz_b"))
+        rc_both, out_both = self.run_check(r_fz, "--base", "HEAD^1")
+        self.assertEqual(rc_both, 0, out_both)
+
+        # Restore single fuzz_codec state for subsequent sub-checks
+        edit(r_fz, "docs/rust-policy/exceptions.toml", lambda _: orig_exc)
         edit(r_fz, "fuzz/Cargo.toml", lambda _: '[package]\nname = "fuzz-pkg"\nversion = "0.0.0"\nedition = "2024"\n\n[[bin]]\nname = "fuzz_codec"\npath = "fuzz_targets/fuzz_codec.rs"\n')
 
         # [patch] inside fuzz/Cargo.toml fails P17

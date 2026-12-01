@@ -1021,10 +1021,13 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
                             old_fuzz_pairs.add((fd, b["name"]))
                 new_fuzz_pairs = {(e["dir"], e["target"]) for e in plan.get("fuzz_entries", [])}
                 dropped_fuzz = sorted(old_fuzz_pairs - new_fuzz_pairs)
-                if dropped_fuzz:
-                    desc = ", ".join(f"{d}:{t}" for d, t in dropped_fuzz)
-                    if not any(manifest_exception(entries or {}, f"fuzz-drop:{d}:{t}") for d, t in dropped_fuzz):
-                        r.fail("P02", f"fuzz targets cannot be dropped without a manifest exception (fuzz-drop:<dir>:<target>): {desc}")
+                unapproved_fuzz = [
+                    (d, t) for d, t in dropped_fuzz
+                    if not manifest_exception(entries or {}, f"fuzz-drop:{d}:{t}")
+                ]
+                if unapproved_fuzz:
+                    desc = ", ".join(f"{d}:{t}" for d, t in unapproved_fuzz)
+                    r.fail("P02", f'fuzz targets cannot be dropped without a manifest exception (rule = "P17", scope = "fuzz-drop:<dir>:<target>"): {desc}')
     rank = {"allow": 0, "warn": 1, "deny": 2, "forbid": 3}
     ws_cargo = ws_path("Cargo.toml", ws_dir)
     old_ws_cargo = ws_path("Cargo.toml", old_ws_dir)
