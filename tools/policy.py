@@ -836,8 +836,12 @@ def cite_ok(r, check, where, text, entries, kind, path=None, lints=(), subject=N
         r.fail(check, f"{where}: {', '.join(e['id'] for e in cited)} does not name {subject} in its scope")
 
 
-def cargo_metadata(r, ws_dir=".", no_deps=True):
-    cmd = ["cargo", "metadata", "--format-version", "1"] + (["--no-deps"] if no_deps else [])
+def cargo_metadata(r, ws_dir=".", no_deps=True, all_features=False):
+    cmd = ["cargo", "metadata", "--format-version", "1"]
+    if no_deps:
+        cmd.append("--no-deps")
+    elif all_features:
+        cmd.append("--all-features")
     try:
         out = subprocess.run(cmd, cwd=ROOT / ws_dir,
                              capture_output=True, text=True, check=True).stdout
@@ -1357,7 +1361,8 @@ def check_crates(r, plan, meta, entries, ws_dir="."):
                                   f"or a missing_docs ratchet in {RATCHET} while the backlog is paid down")
     pure_paths = [v for v in plan["pure"] if v in ms]
     if pure_paths:
-        full_meta = cargo_metadata(r, ws_dir=ws_dir, no_deps=False)
+        # Activate all workspace features so optional dependencies on impure crates cannot bypass P07.
+        full_meta = cargo_metadata(r, ws_dir=ws_dir, no_deps=False, all_features=True)
         if full_meta and isinstance(full_meta.get("resolve"), dict):
             pkg_by_id = {p["id"]: p for p in full_meta.get("packages", [])}
             nodes = {n["id"]: n for n in (full_meta["resolve"].get("nodes") or [])}
@@ -1419,6 +1424,7 @@ def ratchet_compare(path, update, init=False):
     lints = {e["lint"] for e in entries}
     report = Report()
     ws_dir = configured_workspace_dir()
+    ws_root = (ROOT / ws_dir).resolve()
     meta = cargo_metadata(report, ws_dir=ws_dir)
     if meta is None:
         print("\n".join(report.findings), file=sys.stderr)
@@ -1447,7 +1453,12 @@ def ratchet_compare(path, update, init=False):
         span = next((s for s in m.get("spans", []) if s.get("is_primary")), None)
         if not span:
             continue
-        f = rel(ROOT / span["file_name"])
+        cand = pathlib.Path(span["file_name"])
+        if cand.is_absolute():
+            f = rel(cand)
+        else:
+            ws_cand = ws_root / cand
+            f = rel(ws_cand if ws_cand.is_file() else (ROOT / cand))
         if pathlib.Path(f).is_absolute() or not (ROOT / f).is_file():
             continue   # an expansion of a macro from a dependency: not this repository's file
         pkg = dir_pkg.get(rel(pathlib.Path(msg.get("manifest_path", "")).parent))

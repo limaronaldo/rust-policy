@@ -2,8 +2,12 @@
 import datetime
 import importlib.util
 import json
+import pathlib
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 
@@ -1256,8 +1260,25 @@ class SecurityRegressions(unittest.TestCase):
         edit(r_pure, "crates/core/Cargo.toml", lambda t: t + '\n[dev-dependencies]\ntokio = { path = "../tokio" }\n')
         rc_dev, out_dev = self.run_check(r_pure)
         self.assertEqual(rc_dev, 0, out_dev)
-        # normal dependency on tokio fails P07
-        edit(r_pure, "crates/core/Cargo.toml", lambda t: t.replace("[dev-dependencies]", "[dependencies]"))
+        # optional normal dependency on tokio must also fail P07
+        edit(
+            r_pure,
+            "crates/core/Cargo.toml",
+            lambda t: t.replace(
+                '[dev-dependencies]\ntokio = { path = "../tokio" }',
+                '[dependencies]\ntokio = { path = "../tokio", optional = true }',
+            ),
+        )
+        rc_opt, out_opt = self.run_check(r_pure)
+        self.assertEqual(rc_opt, 1, out_opt)
+        self.assertIn("error: P07", out_opt)
+        self.assertIn("tokio", out_opt)
+        # non-optional normal dependency on tokio fails P07
+        edit(
+            r_pure,
+            "crates/core/Cargo.toml",
+            lambda t: t.replace('tokio = { path = "../tokio", optional = true }', 'tokio = { path = "../tokio" }'),
+        )
         rc_impure, out_impure = self.run_check(r_pure)
         self.assertEqual(rc_impure, 1, out_impure)
         self.assertIn("error: P07", out_impure)
@@ -1423,6 +1444,69 @@ class SecurityRegressions(unittest.TestCase):
         self.assertEqual(rc_em, 1, out_em)
         self.assertIn("error: P00", out_em)
         self.assertIn("no [[bin]]", out_em)
+
+    def test_v140_polyglot_ratchet_resolves_workspace_relative_spans(self):
+        with tempfile.TemporaryDirectory(prefix="rp-poly-ratchet-") as td:
+            r = pathlib.Path(td)
+            (r / "rust/core/src").mkdir(parents=True)
+            (r / "rust/Cargo.toml").write_text('[workspace]\nresolver = "3"\nmembers = ["core"]\n')
+            (r / "rust/core/Cargo.toml").write_text(
+                '[package]\nname = "poly-core"\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.85"\n'
+            )
+            (r / "rust/core/src/lib.rs").write_text("pub fn a() {}\npub fn b() {}\n")
+            (r / "rust-policy.toml").write_text(
+                'schema = 1\n[policy]\nowners = ["@org/core"]\n[workspace]\ndir = "rust"\n'
+                '[toolchain]\nstable = "1.97.0"\nmsrv = "1.85"\nedition = "2024"\n'
+                '[crates]\nlibraries = ["rust/core"]\nunsafe_allowed = []\n'
+            )
+            (r / "docs/rust-policy").mkdir(parents=True)
+            (r / "docs/rust-policy/ratchet.toml").write_text(
+                '[[ratchet]]\nlint = "missing_docs"\npackage = "poly-core"\nexception = "EXC-0001"\n[ratchet.files]\n'
+            )
+            (r / ".rust-policy").mkdir(parents=True)
+            shutil.copy2(KIT / "tools/policy.py", r / ".rust-policy/policy.py")
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=r, check=True)
+            subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=r / "rust", check=True, capture_output=True)
+
+            manifest_abs = str((r / "rust/core/Cargo.toml").resolve())
+            diag = "\n".join([
+                json.dumps({
+                    "reason": "compiler-message",
+                    "manifest_path": manifest_abs,
+                    "message": {
+                        "level": "warning",
+                        "code": {"code": "missing_docs"},
+                        "spans": [{"file_name": "core/src/lib.rs", "is_primary": True, "line_start": 1, "column_start": 1}],
+                    },
+                }),
+                json.dumps({
+                    "reason": "compiler-message",
+                    "manifest_path": manifest_abs,
+                    "message": {
+                        "level": "warning",
+                        "code": {"code": "missing_docs"},
+                        "spans": [{"file_name": "core/src/lib.rs", "is_primary": True, "line_start": 2, "column_start": 1}],
+                    },
+                }),
+                json.dumps({"reason": "build-finished", "success": True}),
+            ]) + "\n"
+            diag_file = r / "clippy.json"
+            diag_file.write_text(diag)
+
+            # With 0 allowance, workspace-relative spans must be counted and fail the ratchet
+            res_fail = policy(r, "ratchet", str(diag_file))
+            self.assertEqual(res_fail.returncode, 1, res_fail.stdout + res_fail.stderr)
+            self.assertIn("rust/core/src/lib.rs: 2 missing_docs warnings, ratchet allows 0", res_fail.stderr)
+
+            # --init must record repo-relative path rust/core/src/lib.rs = 2
+            res_init = policy(r, "ratchet", str(diag_file), "--init")
+            self.assertEqual(res_init.returncode, 0, res_init.stdout + res_init.stderr)
+            rat = tomllib.loads((r / "docs/rust-policy/ratchet.toml").read_text())
+            self.assertEqual(rat["ratchet"][0]["files"], {"rust/core/src/lib.rs": 2})
+
+            # Subsequent check with identical diagnostics passes cleanly
+            res_ok = policy(r, "ratchet", str(diag_file))
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
 
 
 class Tables(unittest.TestCase):
