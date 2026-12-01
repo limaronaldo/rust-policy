@@ -445,6 +445,24 @@ class Install(unittest.TestCase):
         )
         self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
 
+        # Reject absolute "/" and symlinked --workspace-dir (closes C-12)
+        bad_slash = subprocess.run(
+            [sys.executable, str(KIT / "scripts/install.py"), "--target", str(self.repo),
+             "--owners", "@org/core", "--policy-sha", "1" * 40, "--workspace-dir", "/"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(bad_slash.returncode, 0)
+        sym = pathlib.Path(self.tmp.name) / "symrepo"
+        sym.mkdir()
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=sym, check=True)
+        (sym / "link").symlink_to(poly / "rust")
+        bad_sym = subprocess.run(
+            [sys.executable, str(KIT / "scripts/install.py"), "--target", str(sym),
+             "--owners", "@org/core", "--policy-sha", "1" * 40, "--workspace-dir", "link"],
+            capture_output=True, text=True,
+        )
+        self.assertNotEqual(bad_sym.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

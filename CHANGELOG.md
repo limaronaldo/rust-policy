@@ -1,5 +1,22 @@
 # Changelog
 
+## 1.4.1 (2026-12-01)
+
+Post-council security & correctness hardening closing all 12 findings (`C-01`–`C-12`) from the 4-agent review council (`2× claude-opus-5-5 xhigh` + `2× claude-sonnet-5-5 xhigh`). Guide stays at `1.4.0`.
+
+- `templates/deny.toml`, `guide/rust-guide.md` (`C-01`): replace invalid `[bans] deny` `deny-features` key with `[[bans.features]]` (`crate = "tokio"`, `deny = ["full"]`), verified against `cargo deny check bans`.
+- `[fuzz]` hardening (`tools/policy.py`, `tools/check.sh`, `.github/workflows/rust-ci.yml`, `C-02`, `C-03`, `C-08`):
+  - Require `"fuzz"` in `adoption.checks` and exact `parent in fuzz_dirs` for `P17` nested-manifest exemption; require non-empty `fuzz.dirs` when `"fuzz"` is adopted; enforce `P02` monotonicity on `(dir, target)` fuzz targets (override via `fuzz-drop:<dir>:<target>`); audit `[patch]`/`[replace]` in `fuzz/Cargo.toml`; protect `/<fuzz-dir>/` under `P16` CODEOWNERS.
+  - Reject leading-dash fuzz target names (`--help`) via `[A-Za-z0-9_][A-Za-z0-9_-]*` in `P00` and runtime validation in `check.sh`; run `cargo fetch --locked --manifest-path` before `cargo fuzz run`/`cmin`.
+  - Cap `fuzz.nightly_seconds` at `2700` to fit within `timeout-minutes: 60`, disambiguate fuzz corpus cache keys (`fuzz-corpus-v1-dir-...--target-...--`), and include `${{ strategy.job-index }}` in crash artifact names.
+- `nextest` & env hardening (`tools/policy.py`, `tools/check.sh`, `C-04`, `C-05`, `C-09`):
+  - Allowlist top-level keys in `nextest.toml` (`P05`), blocking `experimental`, `scripts`, `profile.*.scripts`, and `slow-timeout.on-timeout = "pass"` without a `cargo-config` exception.
+  - Sanitize all `PROPTEST_*` variables via `compgen -v` plus `SNAPSHOTS` in `check.sh`; skip `cargo test --workspace --doc` on bin-only workspaces under `nextest`.
+  - Read `nextest_ci_profile` / `nextest_nightly_profile` strictly from `<ws_dir>/.config/nextest.toml`.
+- Polyglot, `crates.pure`, upgrade ergonomics & docs (`tools/policy.py`, `scripts/install.py`, `scripts/release.py`, `guide/rust-guide.md`, `README.md`, `CHANGELOG.md`, `C-06`, `C-07`, `C-10`–`C-12`):
+  - Pass `--locked` to `cargo metadata --all-features` when `Cargo.lock` exists (`C-06`), compare `P02` lints against the base commit's `workspace.dir` (`C-07`), warn instead of failing when `clippy.toml` `msrv` matches `toolchain.msrv` (`C-10`), add `Upgrade notes`, anchor version checks in `release.py`, reject `--workspace-dir /` and symlinks in `install.py`, fix `check.sh` `usage()` line range, and update `README.md` / `guide/rust-guide.md`.
+- Self-test suite expanded to 208 Python tests (`14 + 91 + 29 + 9 + 32 + 33`).
+
 ## 1.4.0 (2026-11-30)
 
 Polyglot workspaces, mechanical Functional Core enforcement, first-class fuzz/nextest/proptest support, Tier-2 nightly depth, and Modern Rust Architecture guidance. Guide advances from `1.3.0` to `1.4.0`.
@@ -20,8 +37,14 @@ Polyglot workspaces, mechanical Functional Core enforcement, first-class fuzz/ne
   - `.github/workflows/rust-ci.yml`: activate Tier-2 depth on `schedule` runs (`PROPTEST_CASES=20000`, `MIRI_TREE_BORROWS=1`, timed fuzzing + `cmin`) and add `Swatinem/rust-cache` to the `miri` job.
 - Guide, templates & release integrity (`guide/rust-guide.md`, `guide/rules.toml`, `templates/*`, `scripts/release.py`):
   - Guide `1.4.0`: add Modern Rust Architectures table and crate-boundary guidance in Section 2 (Functional Core / Imperative Shell & Sans-I/O, Vertical Slice, Tokio Actor Model, DOD/Arenas, Pragmatic Multi-Adapter + `deny.toml` `wrappers` ACL, type-driven invariants, algebraic `proptest`), Edition 2024 ergonomics (`async || {}`, `let` chains at 1.88+ MSRV), and crates.io OIDC Trusted Publishing in Section 13.
-  - `templates/clippy.toml`: enable `allow-{unwrap,expect,panic,indexing-slicing,dbg,print}-in-tests = true` by default; `templates/deny.toml`: add commented opt-in ACL `wrappers`, `openssl-sys`/`native-tls` and `tokio/full` guardrails; `templates/AGENTS.block.md` & `templates/CLAUDE.block.md`: bump to `1.4.0` with Done criteria, objective Stop Rule, expanded blind-bless prohibition, and literal placeholder secrets rule.
+  - `templates/clippy.toml`: enable `allow-{unwrap,expect,panic,indexing-slicing,dbg,print}-in-tests = true` by default; `templates/deny.toml`: add commented opt-in ACL `wrappers`, `openssl-sys`/`native-tls` and `[[bans.features]]` (`tokio/full`) guardrails; `templates/AGENTS.block.md` & `templates/CLAUDE.block.md`: bump to `1.4.0` with Done criteria, objective Stop Rule, expanded blind-bless prohibition, and literal placeholder secrets rule.
   - `scripts/release.py`: enforce cross-file version synchronization across `VERSION`, `guide/rules.toml`, `guide/rust-guide.md`, `templates/AGENTS.block.md`, `templates/CLAUDE.block.md`, `README.md`, and `CHANGELOG.md`.
+
+### Upgrade notes (`1.3.x` -> `1.4.0`)
+
+- `P16` (`CODEOWNERS`): `nextest.toml` is now part of `PROTECTED`. Full-mode consumers get it automatically on reinstall (`scripts/install.py`); `--mode minimal` consumers managing their own `CODEOWNERS` must add `nextest.toml <owners>`. Repositories adopting `"fuzz"` in `adoption.checks` must also cover `/<fuzz-dir>/` with `policy.owners` in `CODEOWNERS`.
+- `P15` (`issue_comment`): workflows triggered by `on: issue_comment` now require a `workflow` exception in `docs/rust-policy/exceptions.toml`.
+- `P06` (`clippy.toml`): `disallowed-methods`/`disallowed-types`/`disallowed-macros` entries must use table form with a non-empty `reason`; an `msrv` key in `clippy.toml` emits a warning when equal to `toolchain.msrv` and fails when divergent.
 
 ## 1.3.2 (2026-11-24)
 

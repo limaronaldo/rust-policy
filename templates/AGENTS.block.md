@@ -1,4 +1,4 @@
-<!-- BEGIN rust-policy 1.4.0 (managed by rust-policy; edits inside this block fail CI) -->
+<!-- BEGIN rust-policy 1.4.1 (managed by rust-policy; edits inside this block fail CI) -->
 # Rust policy for agents and humans
 
 This repository adopts the Rust Super Guide through rust-policy. These rules summarize human-authored guidance (`docs/rust-policy/guide.md`, section 15) and apply to every change, delegated task and review.
@@ -14,7 +14,8 @@ Rows marked "Review only" in the MUST table are checked by no tool: uphold and r
 ## Commands (CI runs the same script)
 - `.rust-policy/check.sh ci --base <base-commit>`: conformance and every adopted check across `feature_sets`. Use the actual base commit so downgrade, ratchet and ignore-growth checks (`P02`, `P18`, `P19`) compare it. Work is not done until this (or `full` when no base applies) passes on the final diff.
 - `fast` and `full` are broader presets that may include unadopted checks.
-- `.rust-policy/check.sh miri`: focused run on `unsafe_allowed` crates using the pinned nightly (set `MIRI_TREE_BORROWS=1` for the Tree Borrows + strict-provenance pass). Unsupported Miri tests use `#[cfg_attr(miri, ignore = "reason")]` with the required M17 exception or alternative check.
+- `.rust-policy/check.sh miri`: focused run on `unsafe_allowed` crates using the pinned nightly (set `MIRI_TREE_BORROWS=1` for an additional Tree Borrows + strict-provenance pass). Unsupported Miri tests use `#[cfg_attr(miri, ignore = "reason")]` with the required M17 exception or alternative check.
+- `.rust-policy/check.sh fuzz`: corpus replay (or nightly fuzzing on schedule) for `[fuzz] dirs` when `"fuzz"` is adopted.
 - If a command cannot run here, say so. Record the tested commit (or base + uncommitted diff), rerun after edits, and report a check as passed only for the tested state.
 
 ## Hard rules

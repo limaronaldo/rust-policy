@@ -18,7 +18,7 @@ if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; 
   exit 64
 fi
 
-usage() { sed -n '2,9p' "$0" >&2; exit 64; }
+usage() { sed -n '2,10p' "$0" >&2; exit 64; }
 [ $# -ge 1 ] || usage
 cmd="$1"; shift
 explicit_features=false
@@ -57,6 +57,9 @@ done < <(compgen -v CARGO_ || true)
 while IFS= read -r _rp_var; do
   unset -v "$_rp_var"
 done < <(compgen -v NEXTEST_ || true)
+while IFS= read -r _rp_var; do
+  unset -v "$_rp_var"
+done < <(compgen -v PROPTEST_ || true)
 unset -v _rp_var
 RUSTFLAGS="$("${POLICY[@]}" get rustflags)" || exit 1
 WS_DIR="$("${POLICY[@]}" get workspace_dir)" || exit 1
@@ -64,13 +67,10 @@ export RUSTFLAGS RUSTDOCFLAGS=""
 # The log checks below read plain text; colored output and non-C locales would hide what they look for.
 export CARGO_TERM_COLOR=never LC_ALL=C
 # Snapshot and property-test runners must not silently bless or weaken local/PR evidence.
-unset -v INSTA_FORCE_PASS TRYBUILD TRYCMD UPDATE_EXPECT
+unset -v INSTA_FORCE_PASS TRYBUILD TRYCMD UPDATE_EXPECT SNAPSHOTS
 export INSTA_UPDATE=no
 if [ "${RUST_POLICY_CI_SCHEDULE:-0}" = "1" ] && [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${GITHUB_EVENT_NAME:-}" = "schedule" ]; then
   export PROPTEST_CASES=20000
-  unset -v PROPTEST_MAX_SHRINK_ITERS PROPTEST_DISABLE_FAILURE_PERSISTENCE
-else
-  unset -v PROPTEST_CASES PROPTEST_MAX_SHRINK_ITERS PROPTEST_DISABLE_FAILURE_PERSISTENCE
 fi
 cd "$ROOT/$WS_DIR"
 
@@ -249,7 +249,25 @@ run_test() {
     fi
     [ -n "$nx_profile" ] && nx_args=(--profile "$nx_profile")
     cargo nextest run --workspace --locked ${nx_args[@]+"${nx_args[@]}"} ${extra[@]+"${extra[@]}"} || status=$?
-    cargo test --workspace --doc --locked ${extra[@]+"${extra[@]}"} 2>&1 | tee "$log" || status=$?
+    local has_doc="true" meta_json
+    if meta_json="$(cargo metadata --no-deps --format-version 1 --locked 2>/dev/null)"; then
+      has_doc="$(printf '%s' "$meta_json" | python3 -I -c '
+import json, sys
+m = json.load(sys.stdin)
+members = set(m.get("workspace_members", []))
+pkgs = [p for p in m.get("packages", []) if p["id"] in members]
+if not pkgs or not any("targets" in p for p in pkgs):
+    print("true")
+else:
+    ok = any(set(t.get("kind", [])) & {"lib", "rlib", "proc-macro"} for p in pkgs for t in p.get("targets", []))
+    print("true" if ok else "false")
+')" || has_doc="true"
+    fi
+    if [ "$has_doc" = "true" ]; then
+      cargo test --workspace --doc --locked ${extra[@]+"${extra[@]}"} 2>&1 | tee "$log" || status=$?
+    else
+      note "workspace has no library targets; skipping doctest pass"
+    fi
   else
     cargo test --workspace --locked ${extra[@]+"${extra[@]}"} 2>&1 | tee "$log" || status=$?
   fi
@@ -362,8 +380,25 @@ run_fuzz() {
   for line in "${pairs[@]}"; do
     fdir="${line%% *}"
     ftarget="${line#* }"
-    if [ -z "$fdir" ] || [ -z "$ftarget" ] || [ ! -f "$ROOT/$fdir/Cargo.toml" ]; then
+    case "$fdir" in
+      ""|/*|..|../*|*/..|*/../*)
+        note "invalid fuzz directory: $fdir"
+        status=1
+        continue ;;
+    esac
+    case "$ftarget" in
+      ""|-*)
+        note "invalid fuzz target name: $ftarget"
+        status=1
+        continue ;;
+    esac
+    if [ ! -f "$ROOT/$fdir/Cargo.toml" ]; then
       note "fuzz target manifest missing: $fdir/Cargo.toml ($ftarget)"
+      status=1
+      continue
+    fi
+    if ! RUSTUP_TOOLCHAIN="$n" cargo fetch --locked --manifest-path "$ROOT/$fdir/Cargo.toml"; then
+      note "fuzz lockfile check failed for $fdir/Cargo.toml"
       status=1
       continue
     fi

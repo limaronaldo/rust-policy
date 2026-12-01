@@ -386,15 +386,21 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
     def test_v140_proptest_sanitization_and_schedule_tier2(self):
         self.env.update({
             "TRYCMD": "overwrite",
+            "SNAPSHOTS": "overwrite",
             "PROPTEST_CASES": "1",
             "PROPTEST_MAX_SHRINK_ITERS": "0",
             "PROPTEST_DISABLE_FAILURE_PERSISTENCE": "true",
+            "PROPTEST_MAX_DEFAULT_SIZE_RANGE": "1",
+            "PROPTEST_RNG_SEED": "1234",
         })
         res = self.run_check("test")
         self.assertEqual(res.returncode, 0, res.stderr)
         test_envs = [e["env"] for e in self.envs if e["exe"] == "cargo" and "test" in e["args"]]
         self.assertEqual(len(test_envs), 1, self.envs)
-        for var in ("TRYCMD", "PROPTEST_CASES", "PROPTEST_MAX_SHRINK_ITERS", "PROPTEST_DISABLE_FAILURE_PERSISTENCE"):
+        for var in (
+            "TRYCMD", "SNAPSHOTS", "PROPTEST_CASES", "PROPTEST_MAX_SHRINK_ITERS",
+            "PROPTEST_DISABLE_FAILURE_PERSISTENCE", "PROPTEST_MAX_DEFAULT_SIZE_RANGE", "PROPTEST_RNG_SEED",
+        ):
             self.assertNotIn(var, test_envs[0])
 
         # Tier-2 schedule depth sets PROPTEST_CASES=20000
@@ -465,6 +471,20 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
         self.assertNotEqual(res_miss.returncode, 0)
         self.env.pop("RP_TEST_NEXTEST_MISSING")
 
+        # Bin-only workspace under nextest skips `cargo test --workspace --doc` (closes C-05)
+        self.plan["test_runner"] = "nextest"
+        self.plan["nextest_ci_profile"] = ""
+        self.plan["nextest_nightly_profile"] = ""
+        self.env["FAKE_METADATA"] = json.dumps({
+            "workspace_members": ["app"],
+            "packages": [{"id": "app", "name": "app", "features": {}, "dependencies": [], "targets": [{"kind": ["bin"]}]}],
+        })
+        res_bin = self.run_check("test")
+        self.assertEqual(res_bin.returncode, 0, res_bin.stderr)
+        self.assertIn(["cargo", "nextest", "run", "--workspace", "--locked"], self.calls)
+        self.assertFalse(any(c[:2] == ["cargo", "test"] and "--doc" in c for c in self.calls), self.calls)
+        self.env.pop("FAKE_METADATA")
+
         # Polyglot workspace_dir changes cwd for cargo commands
         (self.tmp / "rust").mkdir()
         self.plan["workspace_dir"] = "rust"
@@ -511,6 +531,17 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
         res_fail = self.run_check("fuzz", "--", "fuzz", "fuzz_codec")
         self.assertNotEqual(res_fail.returncode, 0)
         self.assertFalse(any(c[:3] == ["cargo", "fuzz", "cmin"] for c in self.calls), self.calls)
+        self.env.pop("RP_TEST_FUZZ_RUN_STATUS")
+
+        # cargo fetch --locked is invoked for fuzz manifest, and invalid dir/target or missing cargo-fuzz fail
+        res_ok2 = self.run_check("fuzz", "--", "fuzz", "fuzz_codec")
+        self.assertEqual(res_ok2.returncode, 0, res_ok2.stderr)
+        self.assertTrue(any(c[:3] == ["cargo", "fetch", "--locked"] for c in self.calls), self.calls)
+        self.assertNotEqual(self.run_check("fuzz", "--", "fuzz", "--help").returncode, 0)
+        self.assertNotEqual(self.run_check("fuzz", "--", "../escape", "fuzz_codec").returncode, 0)
+        self.env["RP_TEST_FUZZ_MISSING"] = "1"
+        self.assertNotEqual(self.run_check("fuzz", "--", "fuzz", "fuzz_codec").returncode, 0)
+        self.env.pop("RP_TEST_FUZZ_MISSING")
 
 
 if __name__ == "__main__":

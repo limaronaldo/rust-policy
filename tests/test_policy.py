@@ -1252,12 +1252,15 @@ class SecurityRegressions(unittest.TestCase):
         edit(r_pure, "rust-policy.toml", lambda t: t.replace("[crates]\n", '[crates]\npure = ["crates/core"]\n'))
         rc, out = self.run_check(r_pure)
         self.assertEqual(rc, 0, out)
-        # Create a local stub workspace member named "tokio" to simulate impure dependency without network
+        # Create a local stub workspace member named "tokio" and transitive "mid" to simulate impure deps without network
         edit(r_pure, "crates/tokio/Cargo.toml", lambda _: '[package]\nname = "tokio"\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.85"\n\n[lints]\nworkspace = true\n')
         edit(r_pure, "crates/tokio/src/lib.rs", lambda _: "#![forbid(unsafe_code)]\n")
-        edit(r_pure, "Cargo.toml", lambda t: t.replace('"crates/app"]', '"crates/app", "crates/tokio"]'))
+        edit(r_pure, "crates/mid/Cargo.toml", lambda _: '[package]\nname = "mid"\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.85"\n\n[lints]\nworkspace = true\n\n[dependencies]\ntokio = { path = "../tokio" }\n')
+        edit(r_pure, "crates/mid/src/lib.rs", lambda _: "#![forbid(unsafe_code)]\n")
+        edit(r_pure, "Cargo.toml", lambda t: t.replace('"crates/app"]', '"crates/app", "crates/tokio", "crates/mid"]'))
         # dev-dependency on tokio is allowed in pure crate
         edit(r_pure, "crates/core/Cargo.toml", lambda t: t + '\n[dev-dependencies]\ntokio = { path = "../tokio" }\n')
+        sh("cargo", "generate-lockfile", "--offline", cwd=r_pure)
         rc_dev, out_dev = self.run_check(r_pure)
         self.assertEqual(rc_dev, 0, out_dev)
         # optional normal dependency on tokio must also fail P07
@@ -1269,31 +1272,49 @@ class SecurityRegressions(unittest.TestCase):
                 '[dependencies]\ntokio = { path = "../tokio", optional = true }',
             ),
         )
+        sh("cargo", "generate-lockfile", "--offline", cwd=r_pure)
         rc_opt, out_opt = self.run_check(r_pure)
         self.assertEqual(rc_opt, 1, out_opt)
         self.assertIn("error: P07", out_opt)
         self.assertIn("tokio", out_opt)
-        # non-optional normal dependency on tokio fails P07
+        # transitive 2-hop dependency (core -> mid -> tokio) fails P07
         edit(
             r_pure,
             "crates/core/Cargo.toml",
-            lambda t: t.replace('tokio = { path = "../tokio", optional = true }', 'tokio = { path = "../tokio" }'),
+            lambda t: t.replace('tokio = { path = "../tokio", optional = true }', 'mid = { path = "../mid" }'),
         )
-        rc_impure, out_impure = self.run_check(r_pure)
-        self.assertEqual(rc_impure, 1, out_impure)
-        self.assertIn("error: P07", out_impure)
-        self.assertIn("tokio", out_impure)
+        sh("cargo", "generate-lockfile", "--offline", cwd=r_pure)
+        rc_trans, out_trans = self.run_check(r_pure)
+        self.assertEqual(rc_trans, 1, out_trans)
+        self.assertIn("error: P07", out_trans)
+        self.assertIn("mid -> tokio", out_trans)
 
-        # 2. [fuzz] dirs exempts standalone fuzz manifest from P17 nested error
+        # 2. [fuzz] dirs exempts standalone fuzz manifest ONLY when "fuzz" is adopted and exact dir matches
         r_fuzz = consumer()
-        edit(r_fuzz, "fuzz/Cargo.toml", lambda _: '[package]\nname = "fuzz-pkg"\nversion = "0.0.0"\nedition = "2024"\n')
-        edit(r_fuzz, "fuzz/src/lib.rs", lambda _: "")
+        edit(r_fuzz, "fuzz/Cargo.toml", lambda _: '[package]\nname = "fuzz-pkg"\nversion = "0.0.0"\nedition = "2024"\n\n[[bin]]\nname = "fuzz_it"\npath = "fuzz_targets/fuzz_it.rs"\n')
+        edit(r_fuzz, "fuzz/fuzz_targets/fuzz_it.rs", lambda _: "fn main() {}\n")
+        edit(r_fuzz, "fuzz/Cargo.lock", lambda _: "version = 4\n")
         rc_f1, out_f1 = self.run_check(r_fuzz)
         self.assertEqual(rc_f1, 1, out_f1)
         self.assertIn("error: P17", out_f1)
+        # Declaring [fuzz] dirs WITHOUT adopting "fuzz" must NOT exempt P17 (closes C-02 bypass)
         edit(r_fuzz, "rust-policy.toml", lambda t: t + '\n[fuzz]\ndirs = ["fuzz"]\n')
+        rc_f_unadopted, out_f_unadopted = self.run_check(r_fuzz)
+        self.assertEqual(rc_f_unadopted, 1, out_f_unadopted)
+        self.assertIn("error: P17", out_f_unadopted)
+        # Adopting "fuzz" requires CODEOWNERS on /fuzz/ (P16)
+        edit(r_fuzz, "rust-policy.toml", lambda t: t.replace('"miri"]', '"miri", "fuzz"]'))
+        rc_f_noowner, out_f_noowner = self.run_check(r_fuzz)
+        self.assertEqual(rc_f_noowner, 1, out_f_noowner)
+        self.assertIn("error: P16", out_f_noowner)
+        edit(r_fuzz, ".github/CODEOWNERS", lambda t: t + "/fuzz/ @mbras/rust-policy-owners\n")
         rc_f2, out_f2 = self.run_check(r_fuzz)
         self.assertEqual(rc_f2, 0, out_f2)
+        # Nested Cargo.toml inside fuzz/sub/ must still fail P17
+        edit(r_fuzz, "fuzz/sub/Cargo.toml", lambda _: '[package]\nname = "hidden"\nversion = "0.0.0"\nedition = "2024"\n')
+        rc_f_sub, out_f_sub = self.run_check(r_fuzz)
+        self.assertEqual(rc_f_sub, 1, out_f_sub)
+        self.assertIn("error: P17", out_f_sub)
 
         # 3. .config/nextest.toml protected by CODEOWNERS (P16) and checked by P05
         r_nx = consumer()
@@ -1329,15 +1350,20 @@ class SecurityRegressions(unittest.TestCase):
             "P00",
         )
 
-        # 5. clippy.toml validation (reason required on disallowed-*, msrv forbidden)
+        # 5. clippy.toml validation (reason required on disallowed-*, divergent msrv fails, matching msrv warns)
         self.assertFinding(
             lambda r: edit(r, "clippy.toml", lambda _: 'disallowed-methods = ["std::env::var"]\n'),
             "P06",
         )
         self.assertFinding(
-            lambda r: edit(r, "clippy.toml", lambda _: 'msrv = "1.85"\n'),
+            lambda r: edit(r, "clippy.toml", lambda _: 'msrv = "1.80"\n'),
             "P06",
         )
+        r_msrv_warn = consumer()
+        edit(r_msrv_warn, "clippy.toml", lambda _: 'msrv = "1.85"\n')
+        rc_mw, out_mw = self.run_check(r_msrv_warn)
+        self.assertEqual(rc_mw, 0, out_mw)
+        self.assertIn("warning: P06", out_mw)
         assert_clean(
             lambda r: edit(r, "clippy.toml", lambda _: 'disallowed-methods = [{ path = "std::env::var", reason = "use typed config" }]\n'),
         )
@@ -1401,10 +1427,11 @@ class SecurityRegressions(unittest.TestCase):
         self.assertEqual(policy(r_nxp, "get", "nextest_ci_profile").stdout.strip(), "ci")
         self.assertEqual(policy(r_nxp, "get", "nextest_nightly_profile").stdout.strip(), "nightly")
 
-        # 3. [fuzz] auto-discovers [[bin]] targets, enforces P14 fuzz/Cargo.lock, validates sanitizer/nightly_seconds
+        # 3. [fuzz] auto-discovers [[bin]] targets, enforces P14 fuzz/Cargo.lock, P16 CODEOWNERS, P02 monotonicity, sanitizer/nightly_seconds
         r_fz = consumer()
         edit(r_fz, "fuzz/Cargo.toml", lambda _: '[package]\nname = "fuzz-pkg"\nversion = "0.0.0"\nedition = "2024"\n\n[[bin]]\nname = "fuzz_codec"\npath = "fuzz_targets/fuzz_codec.rs"\n')
         edit(r_fz, "fuzz/fuzz_targets/fuzz_codec.rs", lambda _: "fn main() {}\n")
+        edit(r_fz, ".github/CODEOWNERS", lambda t: t + "/fuzz/ @mbras/rust-policy-owners\n")
         edit(r_fz, "rust-policy.toml", lambda t: t.replace(
             '"miri"]', '"miri", "fuzz"]'
         ) + '\n[fuzz]\ndirs = ["fuzz"]\nnightly_seconds = 300\n')
@@ -1422,6 +1449,28 @@ class SecurityRegressions(unittest.TestCase):
         self.assertEqual(json.loads(policy(r_fz, "get", "fuzz_matrix").stdout), [{"dir": "fuzz", "target": "fuzz_codec"}])
         self.assertEqual(policy(r_fz, "get", "fuzz_nightly_seconds").stdout.strip(), "300")
 
+        # Dropping a fuzz target compared to --base fails P02
+        edit(r_fz, "fuzz/Cargo.toml", lambda _: '[package]\nname = "fuzz-pkg"\nversion = "0.0.0"\nedition = "2024"\n\n[[bin]]\nname = "fuzz_other"\npath = "fuzz_targets/fuzz_codec.rs"\n')
+        rc_drop, out_drop = self.run_check(r_fz, "--base", "HEAD^1")
+        self.assertEqual(rc_drop, 1, out_drop)
+        self.assertIn("error: P02", out_drop)
+        self.assertIn("fuzz:fuzz_codec", out_drop)
+        edit(r_fz, "fuzz/Cargo.toml", lambda _: '[package]\nname = "fuzz-pkg"\nversion = "0.0.0"\nedition = "2024"\n\n[[bin]]\nname = "fuzz_codec"\npath = "fuzz_targets/fuzz_codec.rs"\n')
+
+        # [patch] inside fuzz/Cargo.toml fails P17
+        edit(r_fz, "fuzz/Cargo.toml", lambda t: t + '\n[patch.crates-io]\nitoa = { path = "../crates/core" }\n')
+        rc_fpatch, out_fpatch = self.run_check(r_fz)
+        self.assertEqual(rc_fpatch, 1, out_fpatch)
+        self.assertIn("error: P17", out_fpatch)
+        edit(r_fz, "fuzz/Cargo.toml", lambda t: t.split("\n[patch.crates-io]")[0] + "\n")
+
+        # Leading-dash fuzz target name (--help) fails P00 (closes C-03 option injection)
+        edit(r_fz, "fuzz/Cargo.toml", lambda t: t.replace('name = "fuzz_codec"', 'name = "--help"'))
+        rc_dash, out_dash = self.run_check(r_fz)
+        self.assertEqual(rc_dash, 1, out_dash)
+        self.assertIn("error: P00", out_dash)
+        edit(r_fz, "fuzz/Cargo.toml", lambda t: t.replace('name = "--help"', 'name = "fuzz_codec"'))
+
         # sanitizer = "none" rejected when crates.unsafe_allowed is non-empty
         edit(r_fz, "rust-policy.toml", lambda t: t + 'sanitizer = "none"\n')
         rc_san, out_san = self.run_check(r_fz)
@@ -1429,11 +1478,21 @@ class SecurityRegressions(unittest.TestCase):
         self.assertIn("error: P00", out_san)
         self.assertIn('sanitizer = "none"', out_san)
 
-        # nightly_seconds out of bounds fails P00
+        # nightly_seconds out of bounds (both < 60 and > 2700) fails P00
         edit(r_fz, "rust-policy.toml", lambda t: t.replace('sanitizer = "none"\n', '').replace("nightly_seconds = 300", "nightly_seconds = 10"))
         rc_sec, out_sec = self.run_check(r_fz)
         self.assertEqual(rc_sec, 1, out_sec)
         self.assertIn("error: P00", out_sec)
+        edit(r_fz, "rust-policy.toml", lambda t: t.replace("nightly_seconds = 10", "nightly_seconds = 2701"))
+        rc_sec2, out_sec2 = self.run_check(r_fz)
+        self.assertEqual(rc_sec2, 1, out_sec2)
+        self.assertIn("error: P00", out_sec2)
+
+        # Adopting "fuzz" with empty fuzz.dirs fails P00 (closes C-02 silent disable)
+        self.assertFinding(
+            lambda r: edit(r, "rust-policy.toml", lambda t: t.replace('"miri"]', '"miri", "fuzz"]')),
+            "P00",
+        )
 
         # fuzz dir with no [[bin]] fails P00 when fuzz is adopted
         r_empty = consumer()
@@ -1444,6 +1503,38 @@ class SecurityRegressions(unittest.TestCase):
         self.assertEqual(rc_em, 1, out_em)
         self.assertIn("error: P00", out_em)
         self.assertIn("no [[bin]]", out_em)
+
+        # 4. nextest.toml allowlist blocks experimental/scripts and slow-timeout.on-timeout = "pass" (closes C-04)
+        for label, body in (
+            ("experimental", 'experimental = ["setup-scripts"]\n'),
+            ("top-scripts", '[scripts.setup.evil]\ncommand = "true"\n'),
+            ("profile-scripts", '[profile.ci]\nscripts = [{ filter = "all()", setup = "evil" }]\n'),
+            ("override-on-timeout", '[profile.ci]\n[[profile.ci.overrides]]\nfilter = "all()"\nslow-timeout = { period = "1s", on-timeout = "pass" }\n'),
+        ):
+            with self.subTest(nextest_block=label):
+                self.assertFinding(lambda r, b=body: edit(r, ".config/nextest.toml", lambda _: b), "P05")
+
+        # 5. nextest_ci_profile ignores stray nextest.toml (only reads <ws_dir>/.config/nextest.toml, closes C-09)
+        r_stray = consumer()
+        edit(r_stray, "nextest.toml", lambda _: '[profile.ci]\nretries = 0\n')
+        commit(r_stray)
+        self.assertEqual(policy(r_stray, "get", "nextest_ci_profile").stdout.strip(), "")
+
+        # 6. P02 still catches lint lowering when workspace.dir moves (closes C-07)
+        r_mv = consumer()
+        edit(r_mv, "Cargo.toml", lambda t: t + '\nunwrap_used = "deny"\n')
+        commit(r_mv, "base with unwrap_used")
+        for rel_p in ("Cargo.toml", "Cargo.lock", "crates"):
+            src = r_mv / rel_p
+            dst = r_mv / "rust" / rel_p
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+        edit(r_mv, "rust/Cargo.toml", lambda t: t.replace('unwrap_used = "deny"\n', 'unwrap_used = "warn"\n'))
+        edit(r_mv, "rust-policy.toml", lambda t: t.replace("[toolchain]", '[workspace]\ndir = "rust"\n\n[toolchain]').replace('"crates/', '"rust/crates/'))
+        rc_mv, out_mv = self.run_check(r_mv, "--base", "HEAD^1")
+        self.assertEqual(rc_mv, 1, out_mv)
+        self.assertIn("error: P02", out_mv)
+        self.assertIn("clippy::unwrap_used", out_mv)
 
     def test_v140_polyglot_ratchet_resolves_workspace_relative_spans(self):
         with tempfile.TemporaryDirectory(prefix="rp-poly-ratchet-") as td:

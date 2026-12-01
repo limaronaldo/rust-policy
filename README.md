@@ -2,7 +2,7 @@
 
 The central repository that adopts the Rust Super Guide across MBRAS repositories. It owns the guide,
 the reusable CI workflow, the tools every consumer runs, the templates the installer writes, the
-ruleset, and the tests that prove all of it. Version 1.4.0, guide 1.4.0.
+ruleset, and the tests that prove all of it. Version 1.4.1, guide 1.4.0.
 
 ## How it works
 
@@ -20,12 +20,14 @@ ruleset, and the tests that prove all of it. Version 1.4.0, guide 1.4.0.
 2. `rust-ci.yml` carries the sha256 of every managed file. Each job that runs them verifies the
    consumer's copies first, so the tools that run are the ones this release shipped. The policy
    repository can stay private: no extra token or second checkout, only the Actions access setting.
-3. The jobs: `plan`, `conformance` (P00 to P18), `fmt`, `clippy` and `test` per feature set, `doc`,
-   `msrv` per feature set, `deny`, `miri` per feature set (when a crate may use unsafe), and `gate`.
+3. The jobs: `plan`, `conformance` (P00 to P19), `fmt`, `clippy`, `test` and `doc` per feature set,
+   `msrv` per feature set, `deny`, `ratchet` per feature set (when ratchets exist), `miri` per feature
+   set (when a crate may use unsafe), `fuzz` per fuzz target (when `"fuzz"` is adopted), and `gate`.
    Clippy forbids `unsafe_code` in every crate outside `crates.unsafe_allowed`, for all targets.
 4. Only `rust-policy / gate` is required by the ruleset. It runs even when other jobs fail or are
-   skipped and fails unless every job succeeded (Miri may be skipped only when the plan says no
-   crate uses unsafe), because GitHub counts a skipped required check as passing.
+   skipped and fails unless every job succeeded (optional jobs such as `miri`, `ratchet`, or `fuzz`
+   may be skipped only when the plan explicitly marks them off), because GitHub counts a skipped
+   required check as passing.
 5. Humans and agents run `.rust-policy/check.sh ci --base <actual-base-commit>` locally.
    It follows staged adoption; `fast` and `full` are explicit broader presets.
 
@@ -62,9 +64,9 @@ leaves its existing instruction-file symlinks alone. Every managed write rejects
 destinations or ancestor directories, and the installer validates its planned writes before applying them.
 
 ```bash
-git clone git@github.com:mbras/rust-policy.git
+git clone git@github.com:limaronaldo/rust-policy.git
 cd rust-policy
-git switch --detach v1.2.0
+git switch --detach v1.4.1
 python3 scripts/install.py --target ../my-repo --owners @mbras/rust-policy-owners \
   --reviewers @mbras/engineers --policy-sha "$(git rev-parse HEAD)" --edit-sources
 cd ../my-repo
@@ -73,7 +75,7 @@ base_sha="$(git rev-parse origin/main)"
 bash .rust-policy/check.sh ci --base "$base_sha"
 git switch -c adopt-rust-policy
 git add -A
-git commit -m "Adopt rust-policy 1.2.0"
+git commit -m "Adopt rust-policy 1.4.1"
 ```
 
 `--reviewers` adds a catch-all CODEOWNERS line, so every pull request needs a human from that team
@@ -215,16 +217,8 @@ M18 to M22, M24, M25, M28, M31, M32) are refused.
 
 ## Verification status
 
-This 1.2.0 release (guide 1.3.0) passes 190 Python self-tests across all six test modules (`12` workflow tests,
-`84` policy/conformance tests, `25` installer tests, `9` admin script tests, `27` check-runner
-orchestration tests, and `33` real-Cargo integration tests), alongside `release.py --check`,
-`actionlint`, and `shellcheck`.
-
-The 1.2.0 suite and the complete `example-consumer` CI flow (`bash .rust-policy/check.sh ci --base <base>`)
-were verified locally on `darwin/arm64` with `rustc 1.97.0`, `clippy 0.1.97`, exact MSRV `1.85.0`,
-Miri on `nightly-2026-10-15`, `cargo-deny 0.19.0`, `actionlint 1.7.12`, `shellcheck 0.11.0`, and
-`Python 3.14.7`. Full results, fixed findings, and boundaries are recorded in `../REVISAO.md`. Run
-`tests/run.sh` before publishing this release.
-
-No workflow, ruleset or repository permission has been applied to a live GitHub repository as part
-of this release. The pilot and canary experiments in `docs/rollout.md` remain required.
+Run `tests/run.sh`, `shellcheck tools/check.sh`, and `actionlint .github/workflows/rust-ci.yml`
+before publishing any release. This `1.4.1` release (guide `1.4.0`) ships self-tests across six
+Python modules (`test_workflow`, `test_policy`, `test_install`, `test_admin_scripts`,
+`test_check_orchestration`, and real-Cargo `test_check_sh`), pinned to `cargo-deny 0.20.2`,
+`cargo-nextest 0.9.97`, and `cargo-fuzz 0.13.2` in the reusable workflow.
