@@ -18,11 +18,13 @@ class Orchestration(unittest.TestCase):
         shutil.copy2(KIT / "tools/check.sh", self.tmp / ".rust-policy/check.sh")
         self.plan = dict(toolchain="1.97.0", msrv="1.97", nightly="nightly-2026-10-01",
                          workspace_dir=".", test_runner="cargo",
+                         nextest_ci_profile="", nextest_nightly_profile="",
+                         fuzz_targets="", fuzz_sanitizer="address", fuzz_nightly_seconds="600",
                          rustflags="", feature_args="--features=probe\n-", miri_args="-p core",
                          unsafe_args="-p ffi", safe_args="--exclude ffi", ratchet_packages="core",
                          **{"ratchet_allow:core": "-A missing_docs", "ratchet_allow:ffi": "",
                             "ratchet_allow:app": ""})
-        for step in "fmt clippy test doc msrv deny miri ratchet".split():
+        for step in "fmt clippy test doc msrv deny miri fuzz ratchet".split():
             self.plan["run_" + step] = "true" if step in ("miri", "ratchet") else "false"
         (self.tmp / ".rust-policy/policy.py").write_text('''import json, os, sys
 from pathlib import Path
@@ -49,9 +51,14 @@ with open(root / "calls", "a") as f: f.write(json.dumps([exe, *args]) + "\\n")
 with open(root / "envs", "a") as f: f.write(json.dumps({"exe": exe, "args": args, "cwd": os.getcwd(), "env": dict(os.environ)}) + "\\n")
 if exe == "rustc":
     print("release: " + os.environ.get("FAKE_RELEASE", "1.97.0-nightly" if any("nightly" in a for a in args) else "1.97.0"), flush=True)
+    print("host: x86_64-unknown-linux-gnu", flush=True)
     if os.environ.get("RUSTC_LONG_OUTPUT"): print("verbose tail\\n" * 100000)
 if exe == "cargo" and args[:2] == ["nextest", "--version"]:
-    sys.exit(int(os.environ.get("NEXTEST_MISSING", "0")))
+    sys.exit(int(os.environ.get("RP_TEST_NEXTEST_MISSING", "0")))
+if exe == "cargo" and args[:2] == ["fuzz", "--version"]:
+    sys.exit(int(os.environ.get("RP_TEST_FUZZ_MISSING", "0")))
+if exe == "cargo" and args[:2] == ["fuzz", "run"]:
+    sys.exit(int(os.environ.get("RP_TEST_FUZZ_RUN_STATUS", "0")))
 if exe == "cargo" and "metadata" in args:
     if os.environ.get("METADATA_FAIL"): sys.exit(7)
     if os.environ.get("FAKE_METADATA"):
@@ -109,7 +116,7 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
     def test_ci_runs_miri_and_ratchet_for_both_feature_rows(self):
         result = self.run_check("ci", "--base", "base-ref")
         self.assertEqual(result.returncode, 0, result.stderr)
-        miri = [c for c in self.calls if c[0] == "cargo" and "miri" in c]
+        miri = [c for c in self.calls if c[0] == "cargo" and "miri" in c and "test" in c]
         ratchet = [c for c in self.calls if c[0] == "cargo" and "clippy" in c]
         self.assertEqual(len(miri), 2, self.calls)
         self.assertEqual(len(ratchet), 2, self.calls)
@@ -405,30 +412,58 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
     def test_v140_miri_proptest_forward_and_tree_borrows(self):
         res = self.run_check("miri")
         self.assertEqual(res.returncode, 0, res.stderr)
-        miri_envs = [e for e in self.envs if e["exe"] == "cargo" and "miri" in e["args"]]
+        self.assertTrue(any(c[0] == "cargo" and c[-2:] == ["miri", "setup"] for c in self.calls), self.calls)
+        miri_envs = [e for e in self.envs if e["exe"] == "cargo" and "miri" in e["args"] and "test" in e["args"]]
         self.assertEqual(len(miri_envs), 1, miri_envs)
         self.assertEqual(miri_envs[0]["env"].get("PROPTEST_DISABLE_FAILURE_PERSISTENCE"), "true")
+        self.assertEqual(miri_envs[0]["env"].get("PROPTEST_CASES"), "16")
         self.assertIn("-Zmiri-env-forward=PROPTEST_DISABLE_FAILURE_PERSISTENCE", miri_envs[0]["env"].get("MIRIFLAGS", ""))
+        self.assertIn("-Zmiri-env-forward=PROPTEST_CASES", miri_envs[0]["env"].get("MIRIFLAGS", ""))
 
         self.env["MIRI_TREE_BORROWS"] = "1"
         res2 = self.run_check("miri")
         self.assertEqual(res2.returncode, 0, res2.stderr)
-        miri_envs2 = [e for e in self.envs if e["exe"] == "cargo" and "miri" in e["args"]]
+        miri_envs2 = [e for e in self.envs if e["exe"] == "cargo" and "miri" in e["args"] and "test" in e["args"]]
         self.assertEqual(len(miri_envs2), 2, miri_envs2)
+        self.assertEqual(miri_envs2[0]["env"].get("PROPTEST_CASES"), "64")
+        self.assertEqual(miri_envs2[1]["env"].get("PROPTEST_CASES"), "64")
         self.assertIn("-Zmiri-tree-borrows", miri_envs2[1]["env"].get("MIRIFLAGS", ""))
         self.assertIn("-Zmiri-strict-provenance", miri_envs2[1]["env"].get("MIRIFLAGS", ""))
 
     def test_v140_nextest_runner_and_polyglot_workspace_dir(self):
         self.plan["test_runner"] = "nextest"
+        self.env.update({
+            "NEXTEST_RETRIES": "5",
+            "NEXTEST_CONFIG_FILE": "/tmp/evil.toml",
+            "NEXTEST_PROFILE": "evil",
+            "NEXTEST_TEST_FILTER": "none()",
+        })
         res = self.run_check("test")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertIn(["cargo", "nextest", "run", "--workspace", "--locked"], self.calls)
         self.assertIn(["cargo", "test", "--workspace", "--doc", "--locked"], self.calls)
+        nx_env = next(e["env"] for e in self.envs if e["exe"] == "cargo" and e["args"][:2] == ["nextest", "run"])
+        for var in ("NEXTEST_RETRIES", "NEXTEST_CONFIG_FILE", "NEXTEST_PROFILE", "NEXTEST_TEST_FILTER"):
+            self.assertNotIn(var, nx_env)
 
-        self.env["NEXTEST_MISSING"] = "1"
+        # Auto-select --profile ci on PR and --profile nightly on schedule
+        self.plan["nextest_ci_profile"] = "ci"
+        self.plan["nextest_nightly_profile"] = "nightly"
+        res_ci = self.run_check("test")
+        self.assertEqual(res_ci.returncode, 0, res_ci.stderr)
+        self.assertIn(["cargo", "nextest", "run", "--workspace", "--locked", "--profile", "ci"], self.calls)
+
+        self.env.update({"RUST_POLICY_CI_SCHEDULE": "1", "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "schedule"})
+        res_ni = self.run_check("test")
+        self.assertEqual(res_ni.returncode, 0, res_ni.stderr)
+        self.assertIn(["cargo", "nextest", "run", "--workspace", "--locked", "--profile", "nightly"], self.calls)
+        for k in ("RUST_POLICY_CI_SCHEDULE", "GITHUB_ACTIONS", "GITHUB_EVENT_NAME"):
+            self.env.pop(k, None)
+
+        self.env["RP_TEST_NEXTEST_MISSING"] = "1"
         res_miss = self.run_check("test")
         self.assertNotEqual(res_miss.returncode, 0)
-        self.env.pop("NEXTEST_MISSING")
+        self.env.pop("RP_TEST_NEXTEST_MISSING")
 
         # Polyglot workspace_dir changes cwd for cargo commands
         (self.tmp / "rust").mkdir()
@@ -438,6 +473,44 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
         self.assertEqual(res_ws.returncode, 0, res_ws.stderr)
         cargo_rec = next(e for e in self.envs if e["exe"] == "cargo" and "test" in e["args"])
         self.assertEqual(pathlib.Path(cargo_rec["cwd"]).resolve(), (self.tmp / "rust").resolve())
+
+    def test_v140_fuzz_replay_and_nightly_cmin(self):
+        (self.tmp / "fuzz").mkdir()
+        (self.tmp / "fuzz/Cargo.toml").write_text('[package]\nname = "f"\nversion = "0.0.0"\n')
+        self.plan["fuzz_targets"] = "fuzz fuzz_codec"
+        self.plan["fuzz_sanitizer"] = "none"
+        self.plan["fuzz_nightly_seconds"] = "120"
+
+        # PR replay mode: warns on empty corpus, uses --target host triple, RUSTUP_TOOLCHAIN, --sanitizer none, -runs=0
+        res = self.run_check("fuzz")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("is empty", res.stderr)
+        fuzz_rec = next(e for e in self.envs if e["exe"] == "cargo" and e["args"][:2] == ["fuzz", "run"])
+        self.assertEqual(fuzz_rec["env"].get("RUSTUP_TOOLCHAIN"), "nightly-2026-10-01")
+        self.assertIn("--target", fuzz_rec["args"])
+        self.assertIn("x86_64-unknown-linux-gnu", fuzz_rec["args"])
+        self.assertIn("--sanitizer", fuzz_rec["args"])
+        self.assertIn("none", fuzz_rec["args"])
+        self.assertIn("-runs=0", fuzz_rec["args"])
+        self.assertFalse(any(c[:2] == ["cargo", "fuzz"] and c[2] == "cmin" for c in self.calls))
+
+        # Schedule nightly mode: timed fuzz + cmin when corpus non-empty
+        corpus = self.tmp / "fuzz/corpus/fuzz_codec"
+        corpus.mkdir(parents=True, exist_ok=True)
+        (corpus / "seed1").write_bytes(b"{}")
+        self.env.update({"RUST_POLICY_CI_SCHEDULE": "1", "GITHUB_ACTIONS": "true", "GITHUB_EVENT_NAME": "schedule"})
+        res_ni = self.run_check("fuzz", "--", "fuzz", "fuzz_codec")
+        self.assertEqual(res_ni.returncode, 0, res_ni.stderr)
+        run_cmd = next(c for c in self.calls if c[:3] == ["cargo", "fuzz", "run"])
+        self.assertIn("-max_total_time=120", run_cmd)
+        self.assertIn("-rss_limit_mb=4096", run_cmd)
+        self.assertTrue(any(c[:3] == ["cargo", "fuzz", "cmin"] and "fuzz_codec" in c for c in self.calls), self.calls)
+
+        # Failed nightly fuzz must NOT run cmin
+        self.env["RP_TEST_FUZZ_RUN_STATUS"] = "1"
+        res_fail = self.run_check("fuzz", "--", "fuzz", "fuzz_codec")
+        self.assertNotEqual(res_fail.returncode, 0)
+        self.assertFalse(any(c[:3] == ["cargo", "fuzz", "cmin"] for c in self.calls), self.calls)
 
 
 if __name__ == "__main__":

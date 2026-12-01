@@ -20,8 +20,8 @@ env:
   POLICY_VERSION: "1.4.0"
   POLICY_REPO: "limaronaldo/rust-policy"
   POLICY_FILE_SUMS: |
-    d50debaa6ce53787c44eb1b4c75229dcf74c0badec03a777d32727c02212ffa3  .rust-policy/check.sh
-    23a6fe2439aa8a4a1a7e88c294f749434d0e9ef046c5f5d096835caae3d6ee02  .rust-policy/policy.py
+    2294fc967273e5b59b8ab74bb2f868422e7f5f92e43bf1bff5b3a3da6beb1ba8  .rust-policy/check.sh
+    b803fea4ea2737863411be37c4aca685e422525d8332ee736dc5929705be3789  .rust-policy/policy.py
     70bbaa57807093c39c26b8e9c038c1d6e3d70bde9d7d4d01d30be7cfba8579a2  docs/rust-policy/guide.md
     3995cf67c5b9b34c81196fb3bfc3107c48a30a26423766bac7ba05794b2da520  .claude/agents/rust-reviewer.md
     9c2cb660d9b6220967255e54a4aba34e77e5b4fe7f87619162cc4d447a99107c  .codex/agents/rust-reviewer.toml
@@ -56,6 +56,8 @@ jobs:
       run_ratchet: ${{ steps.plan.outputs.run_ratchet }}
       run_miri: ${{ steps.plan.outputs.run_miri }}
       miri_args: ${{ steps.plan.outputs.miri_args }}
+      run_fuzz: ${{ steps.plan.outputs.run_fuzz }}
+      fuzz_matrix: ${{ steps.plan.outputs.fuzz_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -367,6 +369,11 @@ jobs:
         run: printf '%s' "$POLICY_FILE_SUMS" | sha256sum --check --strict --ignore-missing
       - name: Install pinned nightly with Miri
         run: rustup toolchain install "$NIGHTLY" --profile minimal --component miri,rust-src --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ needs.plan.outputs.workspace_dir }}
+          key: miri-${{ matrix.id }}-${{ needs.plan.outputs.nightly }}-${{ hashFiles('rust-policy.toml') }}
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - name: Miri on the crates allowed to use unsafe, per feature set
         env:
           FEATURE_ARGS: ${{ matrix.args }}
@@ -378,12 +385,75 @@ jobs:
         if: ${{ always() }}
         run: printf '%s' "$POLICY_FILE_SUMS" | sha256sum --check --strict --ignore-missing
 
+  fuzz:
+    name: fuzz (${{ matrix.dir }}:${{ matrix.target }})
+    needs: plan
+    if: ${{ needs.plan.outputs.run_fuzz == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: ${{ needs.plan.outputs.nightly }}
+      NIGHTLY: ${{ needs.plan.outputs.nightly }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.fuzz_matrix) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify managed files
+        run: printf '%s' "$POLICY_FILE_SUMS" | sha256sum --check --strict --ignore-missing
+      - name: Install pinned nightly toolchain
+        run: rustup toolchain install "$NIGHTLY" --profile minimal --no-self-update
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ${{ matrix.dir }}
+          key: fuzz-build-${{ needs.plan.outputs.nightly }}-${{ matrix.dir }}-${{ hashFiles('rust-policy.toml') }}
+          save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+      - name: Install cargo-fuzz
+        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        with:
+          tool: cargo-fuzz@0.13.2
+      - name: Restore fuzz corpus (read-only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.dir }}/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.dir }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.dir }}-${{ matrix.target }}-
+      - name: Fuzz corpus replay (PR) or timed fuzzing and minimization (schedule)
+        env:
+          FUZZ_DIR: ${{ matrix.dir }}
+          FUZZ_TARGET: ${{ matrix.target }}
+          RUST_POLICY_CI_SCHEDULE: ${{ github.event_name == 'schedule' && '1' || '0' }}
+        run: bash .rust-policy/check.sh fuzz -- "$FUZZ_DIR" "$FUZZ_TARGET"
+      - name: Save minimized fuzz corpus (schedule on default branch only)
+        if: ${{ github.event_name == 'schedule' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ matrix.dir }}/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.dir }}-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Upload fuzz crash artifacts on failure
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crash-${{ matrix.target }}-${{ github.run_id }}
+          path: ${{ matrix.dir }}/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 30
+      - name: Re-verify managed files after execution
+        if: ${{ always() }}
+        run: printf '%s' "$POLICY_FILE_SUMS" | sha256sum --check --strict --ignore-missing
+
   # The only check a ruleset requires. It runs even when other jobs fail or are skipped, because
   # GitHub counts a skipped required check as passing and skips every job whose needs failed.
   gate:
     name: gate
     if: ${{ always() }}
-    needs: [plan, conformance, fmt, clippy, test, doc, msrv, deny, ratchet, miri]
+    needs: [plan, conformance, fmt, clippy, test, doc, msrv, deny, ratchet, miri, fuzz]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions: {}
@@ -399,7 +469,7 @@ jobs:
           planned_off = set()   # jobs the plan turned off (adoption.checks, no unsafe crate, no ratchet)
           if plan.get("result") == "success":
               outputs = plan.get("outputs", {})
-              optional = ("fmt", "clippy", "test", "doc", "msrv", "deny", "ratchet", "miri")
+              optional = ("fmt", "clippy", "test", "doc", "msrv", "deny", "ratchet", "miri", "fuzz")
               planned_off = {j for j in optional if outputs.get(f"run_{j}") == "false"}
           rows, blocking = [], []
           for job in sorted(needs):

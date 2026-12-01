@@ -238,7 +238,7 @@ def render_profile(root, args, meta, ws_dir="."):
                  "{all_features}": all_features, "{workspace_section}": workspace_section}.items():
         out = out.replace(k, v)
     out = out.replace("{owners}", args.owners)
-    checks = csv_values(args.checks, "--checks") if args.checks is not None else list(policy.CHECKS)
+    checks = csv_values(args.checks, "--checks") if args.checks is not None else list(policy.DEFAULT_CHECKS)
     ci, agents = ("standalone", "external") if args.mode == "minimal" else ("reusable", "block")
     vis_line = f'\nvisibility = "{args.visibility}"' if args.visibility == "public" else ""
     out = out.replace("{adoption}", f'ci = "{ci}"\nagents = "{agents}"{vis_line}\nchecks = {toml_list(checks)}')

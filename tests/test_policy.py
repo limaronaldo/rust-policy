@@ -1353,6 +1353,77 @@ class SecurityRegressions(unittest.TestCase):
             "P00",
         )
 
+    def test_v140_fuzz_autodiscovery_and_nextest_overrides(self):
+        # 1. nextest [[profile.*.overrides]] retries and default-filter fail P05 unless exempted
+        self.assertFinding(
+            lambda r: edit(r, ".config/nextest.toml", lambda _: '[profile.ci]\nfail-fast = false\n[[profile.ci.overrides]]\nfilter = "all()"\nretries = 2\n'),
+            "P05",
+        )
+        self.assertFinding(
+            lambda r: edit(r, ".config/nextest.toml", lambda _: '[profile.ci]\n[[profile.ci.overrides]]\nfilter = "all()"\nretries = { backoff = "fixed", count = 1 }\n'),
+            "P05",
+        )
+        self.assertFinding(
+            lambda r: edit(r, ".config/nextest.toml", lambda _: '[profile.ci]\n[[profile.ci.overrides]]\ndefault-filter = "none()"\n'),
+            "P05",
+        )
+        r_ov_ok = consumer()
+        edit(r_ov_ok, ".config/nextest.toml", lambda _: '[profile.ci]\n[[profile.ci.overrides]]\nfilter = "test(flaky)"\nretries = 1\n')
+        edit(r_ov_ok, "docs/rust-policy/exceptions.toml", lambda t: t + exc("EXC-0001", "cargo-config", "P05", "nextest.profile.ci.overrides.retries"))
+        rc_ov, out_ov = self.run_check(r_ov_ok)
+        self.assertEqual(rc_ov, 0, out_ov)
+
+        # 2. nextest_ci_profile and nextest_nightly_profile detection
+        r_nxp = consumer()
+        edit(r_nxp, ".config/nextest.toml", lambda _: '[profile.ci]\nfail-fast = false\nretries = 0\n\n[profile.nightly]\nfail-fast = false\nretries = 0\n')
+        commit(r_nxp)
+        self.assertEqual(policy(r_nxp, "get", "nextest_ci_profile").stdout.strip(), "ci")
+        self.assertEqual(policy(r_nxp, "get", "nextest_nightly_profile").stdout.strip(), "nightly")
+
+        # 3. [fuzz] auto-discovers [[bin]] targets, enforces P14 fuzz/Cargo.lock, validates sanitizer/nightly_seconds
+        r_fz = consumer()
+        edit(r_fz, "fuzz/Cargo.toml", lambda _: '[package]\nname = "fuzz-pkg"\nversion = "0.0.0"\nedition = "2024"\n\n[[bin]]\nname = "fuzz_codec"\npath = "fuzz_targets/fuzz_codec.rs"\n')
+        edit(r_fz, "fuzz/fuzz_targets/fuzz_codec.rs", lambda _: "fn main() {}\n")
+        edit(r_fz, "rust-policy.toml", lambda t: t.replace(
+            '"miri"]', '"miri", "fuzz"]'
+        ) + '\n[fuzz]\ndirs = ["fuzz"]\nnightly_seconds = 300\n')
+        # Missing fuzz/Cargo.lock fails P14 when fuzz is adopted
+        rc_nolock, out_nolock = self.run_check(r_fz)
+        self.assertEqual(rc_nolock, 1, out_nolock)
+        self.assertIn("error: P14", out_nolock)
+        self.assertIn("fuzz/Cargo.lock", out_nolock)
+
+        edit(r_fz, "fuzz/Cargo.lock", lambda _: "version = 4\n")
+        rc_fz_ok, out_fz_ok = self.run_check(r_fz)
+        self.assertEqual(rc_fz_ok, 0, out_fz_ok)
+        self.assertEqual(policy(r_fz, "get", "run_fuzz").stdout.strip(), "true")
+        self.assertEqual(policy(r_fz, "get", "fuzz_targets").stdout.strip(), "fuzz fuzz_codec")
+        self.assertEqual(json.loads(policy(r_fz, "get", "fuzz_matrix").stdout), [{"dir": "fuzz", "target": "fuzz_codec"}])
+        self.assertEqual(policy(r_fz, "get", "fuzz_nightly_seconds").stdout.strip(), "300")
+
+        # sanitizer = "none" rejected when crates.unsafe_allowed is non-empty
+        edit(r_fz, "rust-policy.toml", lambda t: t + 'sanitizer = "none"\n')
+        rc_san, out_san = self.run_check(r_fz)
+        self.assertEqual(rc_san, 1, out_san)
+        self.assertIn("error: P00", out_san)
+        self.assertIn('sanitizer = "none"', out_san)
+
+        # nightly_seconds out of bounds fails P00
+        edit(r_fz, "rust-policy.toml", lambda t: t.replace('sanitizer = "none"\n', '').replace("nightly_seconds = 300", "nightly_seconds = 10"))
+        rc_sec, out_sec = self.run_check(r_fz)
+        self.assertEqual(rc_sec, 1, out_sec)
+        self.assertIn("error: P00", out_sec)
+
+        # fuzz dir with no [[bin]] fails P00 when fuzz is adopted
+        r_empty = consumer()
+        edit(r_empty, "fuzz/Cargo.toml", lambda _: '[package]\nname = "fuzz-empty"\nversion = "0.0.0"\nedition = "2024"\n')
+        edit(r_empty, "fuzz/Cargo.lock", lambda _: "version = 4\n")
+        edit(r_empty, "rust-policy.toml", lambda t: t.replace('"miri"]', '"miri", "fuzz"]') + '\n[fuzz]\ndirs = ["fuzz"]\n')
+        rc_em, out_em = self.run_check(r_empty)
+        self.assertEqual(rc_em, 1, out_em)
+        self.assertIn("error: P00", out_em)
+        self.assertIn("no [[bin]]", out_em)
+
 
 class Tables(unittest.TestCase):
     def test_rules_table_matches_guide(self):

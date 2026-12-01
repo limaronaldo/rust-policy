@@ -31,7 +31,9 @@ CALLER = ".github/workflows/rust-policy.yml"
 MANAGED_FILES = (".rust-policy/check.sh", ".rust-policy/policy.py", "docs/rust-policy/guide.md")
 OPTIONAL_FILES = (".claude/agents/rust-reviewer.md", ".codex/agents/rust-reviewer.toml",
                   "docs/rust-policy/AGENTS.rust.md")
-CHECKS = ("fmt", "clippy", "test", "doc", "msrv", "deny", "miri")   # conformance always runs
+DEFAULT_CHECKS = ("fmt", "clippy", "test", "doc", "msrv", "deny", "miri")   # default adoption checks
+CHECKS = (*DEFAULT_CHECKS, "fuzz")   # conformance always runs
+FUZZ_SANITIZERS = ("address", "none")
 MANAGED_BLOCKS = ("AGENTS.md", "CLAUDE.md")
 BLOCK = re.compile(r"^<!-- BEGIN rust-policy .*?^<!-- END rust-policy -->\n?", re.S | re.M)
 OWNERS_BLOCK = re.compile(r"^# BEGIN rust-policy.*?^# END rust-policy[^\n]*\n?", re.S | re.M)
@@ -210,7 +212,7 @@ def validate_profile(p):
          "policy.unsafe_owners must list valid code owners, e.g. [\"@mbras/rust-safety-owners\"]")
     adoption_tbl = table_of("adoption")
     need(set(adoption_tbl) <= {"checks", "ci", "agents", "visibility"}, f"unknown adoption keys: {sorted(adoption_tbl)}")
-    checks = adoption_tbl.get("checks", list(CHECKS))
+    checks = adoption_tbl.get("checks", list(DEFAULT_CHECKS))
     need(isinstance(checks, list) and set(checks) <= set(CHECKS) and len(set(checks)) == len(checks),
          f"adoption.checks must list distinct checks from {list(CHECKS)}")
     ci = adoption_tbl.get("ci", "reusable")
@@ -269,11 +271,6 @@ def validate_profile(p):
     miri_names = [n for v, n in zip(paths["unsafe_allowed"], names["unsafe_allowed"]) if v not in paths["miri_exempt"]]
     run_miri = "miri" in (checks if isinstance(checks, list) else []) and bool(miri_names)
     nightly = tc.get("nightly", "")
-    if run_miri:
-        need(isinstance(nightly, str) and NIGHTLY.fullmatch(nightly),
-             "toolchain.nightly (nightly-YYYY-MM-DD) is required when Miri runs (crates.unsafe_allowed minus miri_exempt)")
-    elif nightly:
-        need(isinstance(nightly, str) and NIGHTLY.fullmatch(nightly), "toolchain.nightly must look like nightly-YYYY-MM-DD")
     build = table_of("build")
     need(set(build) <= {"rustflags"}, f"unknown build keys: {sorted(build)}")
     flags = build.get("rustflags", [])
@@ -288,15 +285,72 @@ def validate_profile(p):
     test_runner = test_tbl.get("runner", "cargo")
     need(test_runner in TEST_RUNNERS, f"test.runner must be one of {list(TEST_RUNNERS)}: {test_runner!r}")
     fuzz_tbl = table_of("fuzz")
-    need(set(fuzz_tbl) <= {"dirs"}, f"unknown fuzz keys: {sorted(fuzz_tbl)}")
+    need(set(fuzz_tbl) <= {"dirs", "sanitizer", "nightly_seconds"}, f"unknown fuzz keys: {sorted(fuzz_tbl)}")
     fuzz_raw = fuzz_tbl.get("dirs", [])
     need(isinstance(fuzz_raw, list) and all(isinstance(v, str) for v in fuzz_raw), "fuzz.dirs must be a list of paths")
     fuzz_dirs = [v.rstrip("/") for v in fuzz_raw if isinstance(v, str)]
+    fuzz_sanitizer = fuzz_tbl.get("sanitizer", "address")
+    need(fuzz_sanitizer in FUZZ_SANITIZERS, f"fuzz.sanitizer must be one of {list(FUZZ_SANITIZERS)}: {fuzz_sanitizer!r}")
+    if fuzz_sanitizer == "none" and paths["unsafe_allowed"]:
+        errs.append("fuzz.sanitizer = \"none\" is allowed only when crates.unsafe_allowed is empty")
+    fuzz_nightly_seconds = fuzz_tbl.get("nightly_seconds", 600)
+    need(type(fuzz_nightly_seconds) is int and 60 <= fuzz_nightly_seconds <= 3600,
+         f"fuzz.nightly_seconds must be an integer between 60 and 3600: {fuzz_nightly_seconds!r}")
+    fuzz_entries = []
+    seen_fuzz = set()
+    fuzz_adopted = "fuzz" in (checks if isinstance(checks, list) else [])
     for v in fuzz_dirs:
         ok = bool(REL_PATH.fullmatch(v)) and "." not in v.split("/") and ".." not in v.split("/")
         need(ok, f"fuzz.dirs: bad path {v!r}")
-        if ok:
-            need((ROOT / v / "Cargo.toml").is_file(), f"fuzz.dirs: {v}/Cargo.toml does not exist")
+        if not ok:
+            continue
+        cur = ROOT
+        sym_bad = False
+        for part in v.split("/"):
+            cur = cur / part
+            if cur.is_symlink():
+                sym_bad = True
+                break
+        need(not sym_bad, f"fuzz.dirs must not traverse symlinks: {v!r}")
+        manifest_path = ROOT / v / "Cargo.toml"
+        need(manifest_path.is_file(), f"fuzz.dirs: {v}/Cargo.toml does not exist")
+        if sym_bad or not manifest_path.is_file():
+            continue
+        try:
+            fm = load_toml(f"{v}/Cargo.toml") or {}
+        except tomllib.TOMLDecodeError as e:
+            errs.append(f"fuzz.dirs: {v}/Cargo.toml is not valid TOML: {e}")
+            continue
+        bins = fm.get("bin", [])
+        if not isinstance(bins, list):
+            errs.append(f"fuzz.dirs: {v}/Cargo.toml `bin` must be an array of tables ([[bin]])")
+            continue
+        dir_targets = []
+        for b in bins:
+            if not isinstance(b, dict):
+                continue
+            tname = b.get("name")
+            if not (isinstance(tname, str) and re.fullmatch(r"[A-Za-z0-9_-]+", tname)):
+                errs.append(f"fuzz.dirs: {v}/Cargo.toml has invalid [[bin]] target name {tname!r}")
+                continue
+            bpath = b.get("path")
+            if isinstance(bpath, str) and not (ROOT / v / bpath).is_file():
+                errs.append(f"fuzz.dirs: {v}/Cargo.toml target {tname!r} points to missing file {bpath!r}")
+                continue
+            if (v, tname) in seen_fuzz:
+                errs.append(f"fuzz.dirs: duplicate fuzz target {v}:{tname}")
+                continue
+            seen_fuzz.add((v, tname))
+            dir_targets.append(tname)
+            fuzz_entries.append({"dir": v, "target": tname})
+        if fuzz_adopted and not dir_targets:
+            errs.append(f"fuzz.dirs: {v}/Cargo.toml defines no [[bin]] fuzz targets (required when \"fuzz\" is in adoption.checks)")
+    run_fuzz = fuzz_adopted and bool(fuzz_entries)
+    if run_miri or run_fuzz:
+        need(isinstance(nightly, str) and NIGHTLY.fullmatch(nightly),
+             "toolchain.nightly (nightly-YYYY-MM-DD) is required when Miri or fuzz runs")
+    elif nightly:
+        need(isinstance(nightly, str) and NIGHTLY.fullmatch(nightly), "toolchain.nightly must look like nightly-YYYY-MM-DD")
     sets = p.get("feature_sets")
     if sets is None:
         sets = [{"id": "default", "args": ""}]
@@ -320,15 +374,35 @@ def validate_profile(p):
     errs += ratchet_errs
     if errs:
         raise ProfileError(errs)
+    nextest_profs = set()
+    nx_candidates = [ws_path(".config/nextest.toml", ws_dir), ws_path("nextest.toml", ws_dir)]
+    if ws_dir != ".":
+        nx_candidates += [".config/nextest.toml", "nextest.toml"]
+    for nx_path in nx_candidates:
+        if (ROOT / nx_path).is_file():
+            try:
+                nx_data = load_toml(nx_path) or {}
+            except tomllib.TOMLDecodeError:
+                nx_data = {}
+            if isinstance(nx_data, dict) and isinstance(nx_data.get("profile"), dict):
+                nextest_profs = set(nx_data["profile"])
+            break
     unsafe_names = names["unsafe_allowed"]
     out = {f"run_{c}": "true" if c in checks else "false" for c in CHECKS}
     return out | {
         "toolchain": stable, "msrv": ".".join(map(str, norm_version(msrv))), "edition": edition, "nightly": nightly or "",
         "workspace_dir": ws_dir, "test_runner": test_runner,
+        "nextest_ci_profile": "ci" if "ci" in nextest_profs else "",
+        "nextest_nightly_profile": "nightly" if "nightly" in nextest_profs else "",
         "matrix": json.dumps(matrix), "msrv_matrix": json.dumps([{**m, "os": "ubuntu-24.04"} for m in matrix]),
         "checks": " ".join(checks), "ci": ci, "agents": agents, "visibility": visibility,
         "run_miri": "true" if run_miri else "false",
         "miri_args": " ".join(f"-p {n}" for n in miri_names),
+        "run_fuzz": "true" if run_fuzz else "false",
+        "fuzz_matrix": json.dumps(fuzz_entries if run_fuzz else [{"dir": "none", "target": "none"}]),
+        "fuzz_targets": "\n".join(f"{e['dir']} {e['target']}" for e in fuzz_entries),
+        "fuzz_sanitizer": fuzz_sanitizer,
+        "fuzz_nightly_seconds": str(fuzz_nightly_seconds),
         "run_ratchet": "true" if ratchet else "false",
         "ratchet_packages": " ".join(sorted({e["package"] for e in ratchet})),
         "feature_args": "\n".join(m["args"] or "-" for m in matrix),
@@ -878,7 +952,7 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
             old_ad = old_p.get("adoption", {})
             if not isinstance(old_ad, dict) or old_ad.get("ci", "reusable") not in ("reusable", "standalone"):
                 raise ValueError("adoption must be a table and adoption.ci reusable or standalone")
-            old_checks = old_ad.get("checks", list(CHECKS))
+            old_checks = old_ad.get("checks", list(DEFAULT_CHECKS))
             if not isinstance(old_checks, list) or not all(isinstance(x, str) and x in CHECKS for x in old_checks):
                 raise ValueError("adoption.checks must list known checks")
             old_sets = old_p.get("feature_sets")
@@ -899,7 +973,7 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
                     r.fail("P02", f"toolchain.stable goes down from {old_stable} to {new_stable}")
             new_ad = profile.get("adoption")
             if isinstance(new_ad, dict):
-                new_checks = new_ad.get("checks", CHECKS)
+                new_checks = new_ad.get("checks", list(DEFAULT_CHECKS))
                 if isinstance(new_checks, list) and all(isinstance(x, str) for x in new_checks):
                     dropped = set(old_checks) - set(new_checks)
                     if dropped:
@@ -1153,6 +1227,25 @@ def check_cargo_config(r, entries, ws_dir="."):
                 if not any(e["valid"] and e.get("kind") == "cargo-config" and e.get("scope") == scope for e in entries.values()):
                     r.fail("P05", f"{nf}: [profile.{pname}] retries > 0 hides flaky tests; "
                                   f"remove it or register a cargo-config exception with scope = \"{scope}\"")
+            overrides = ptbl.get("overrides")
+            if isinstance(overrides, list):
+                for ov in overrides:
+                    if not isinstance(ov, dict):
+                        continue
+                    if "default-filter" in ov:
+                        scope = f"nextest.profile.{pname}.overrides.default-filter"
+                        if not any(e["valid"] and e.get("kind") == "cargo-config" and e.get("scope") == scope for e in entries.values()):
+                            r.fail("P05", f"{nf}: [[profile.{pname}.overrides]] default-filter silently skips tests; "
+                                          f"remove it or register a cargo-config exception with scope = \"{scope}\"")
+                    ov_retries = ov.get("retries")
+                    ov_has_retries = (type(ov_retries) is int and ov_retries > 0) or (
+                        isinstance(ov_retries, dict) and type(ov_retries.get("count")) is int and ov_retries.get("count") > 0
+                    )
+                    if ov_has_retries:
+                        scope = f"nextest.profile.{pname}.overrides.retries"
+                        if not any(e["valid"] and e.get("kind") == "cargo-config" and e.get("scope") == scope for e in entries.values()):
+                            r.fail("P05", f"{nf}: [[profile.{pname}.overrides]] retries > 0 hides flaky tests; "
+                                          f"remove it or register a cargo-config exception with scope = \"{scope}\"")
 
 
 def check_toolchain(r, plan, meta, msrv_adopted=True, ws_dir="."):
@@ -1768,10 +1861,15 @@ def check_agent_files(r, plan=None):
             r.fail("P13", f"{f}: the AGENTS.md chain is {total} bytes; keep it under {AGENTS_CHAIN_LIMIT} (Codex truncates at 32 KiB)")
 
 
-def check_lockfile(r, ws_dir="."):
+def check_lockfile(r, ws_dir=".", fuzz_dirs=(), fuzz_adopted=False):
     ws_lock = ws_path("Cargo.lock", ws_dir)
     if not tracked(ws_lock):
         r.fail("P14", f"{ws_lock} must be committed: CI builds with --locked (MBRAS policy for every repository)")
+    if fuzz_adopted:
+        for d in fuzz_dirs:
+            flock = f"{d}/Cargo.lock"
+            if not tracked(flock):
+                r.fail("P14", f"{flock} must be committed when \"fuzz\" is in adoption.checks")
 
 
 MIRI_ONLY_IGNORE = re.compile(
@@ -2172,7 +2270,9 @@ def cmd_check(base):
     if "deny" in adopted:
         check_deny(r, entries, ws_dir=ws_dir)
     check_agent_files(r, plan)
-    check_lockfile(r, ws_dir=ws_dir)
+    if plan and fuzz_dirs and "fuzz" not in adopted:
+        r.warn("P17", "fuzz.dirs is configured, but \"fuzz\" is not in adoption.checks; add \"fuzz\" to enable PR corpus replay and nightly fuzzing")
+    check_lockfile(r, ws_dir=ws_dir, fuzz_dirs=fuzz_dirs, fuzz_adopted=("fuzz" in adopted))
     check_workflows(r, entries)
     check_codeowners(r, plan, meta)
     for w in sorted(r.warnings):

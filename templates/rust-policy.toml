@@ -39,9 +39,11 @@ unsafe_allowed = {unsafe_allowed}
 # [test]
 # runner = "nextest"
 
-# Standalone fuzz crate directories (exempted from P17 nested-manifest exceptions while keeping policy-owner review here).
+# Standalone fuzz crate directories (add "fuzz" to adoption.checks + set toolchain.nightly to enable CI replay/nightly fuzzing).
 # [fuzz]
 # dirs = ["fuzz"]
+# sanitizer = "address"   # "address" (default) or "none" (only when crates.unsafe_allowed is empty)
+# nightly_seconds = 600   # 60..=3600 seconds per target on scheduled runs
 
 # One clippy, test, MSRV and Miri job per feature set. args accepts only --no-default-features,
 # --all-features and --features=a,b. os accepts ubuntu-24.04 (default) and ubuntu-24.04-arm.
