@@ -4,14 +4,15 @@
 #   .rust-policy/check.sh fast           fmt, clippy, test, doc, conformance
 #   .rust-policy/check.sh full           fast plus msrv and deny
 #   .rust-policy/check.sh ci --base REF  conformance against REF, then every adopted feature set
-#   .rust-policy/check.sh STEP [-- ARGS] one step: fmt clippy test doc msrv deny miri ratchet conformance
+#   .rust-policy/check.sh STEP [-- ARGS] one step: fmt clippy test doc msrv deny miri fuzz ratchet conformance
 # ARGS are feature flags (--no-default-features, --all-features, --features=a,b) for clippy, test,
-# msrv, miri and ratchet. `ratchet --update` lowers the counts in docs/rust-policy/ratchet.toml;
-# `ratchet --init` fills a new entry (one with no files yet) with today's counts.
+# doc, msrv, miri and ratchet, or `<dir> <target>` for fuzz. `ratchet --update` lowers the counts in
+# docs/rust-policy/ratchet.toml; `ratchet --init` fills a new entry with today's counts.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-POLICY=(python3 -I .rust-policy/policy.py)
+ROOT="$(pwd)"
+POLICY=(python3 -I "$ROOT/.rust-policy/policy.py")
 if ! python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
   echo "rust-policy: python3 3.11 or newer is required (tomllib)" >&2
   exit 64
@@ -36,7 +37,7 @@ case "$cmd" in
     fi
     extra=() ;;
   fast|full|fmt|deny) [ "$#" -eq 0 ] || usage ;;
-  clippy|test|doc|msrv|miri|ratchet) ;;
+  clippy|test|doc|msrv|miri|fuzz|ratchet) ;;
   *) usage ;;
 esac
 
@@ -53,14 +54,25 @@ while IFS= read -r _rp_var; do
       unset -v "$_rp_var" ;;
   esac
 done < <(compgen -v CARGO_ || true)
+while IFS= read -r _rp_var; do
+  unset -v "$_rp_var"
+done < <(compgen -v NEXTEST_ || true)
 unset -v _rp_var
 RUSTFLAGS="$("${POLICY[@]}" get rustflags)" || exit 1
+WS_DIR="$("${POLICY[@]}" get workspace_dir)" || exit 1
 export RUSTFLAGS RUSTDOCFLAGS=""
 # The log checks below read plain text; colored output and non-C locales would hide what they look for.
 export CARGO_TERM_COLOR=never LC_ALL=C
-# Snapshot runners must not silently bless or force-pass local evidence.
-unset -v INSTA_FORCE_PASS TRYBUILD UPDATE_EXPECT
+# Snapshot and property-test runners must not silently bless or weaken local/PR evidence.
+unset -v INSTA_FORCE_PASS TRYBUILD TRYCMD UPDATE_EXPECT
 export INSTA_UPDATE=no
+if [ "${RUST_POLICY_CI_SCHEDULE:-0}" = "1" ] && [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${GITHUB_EVENT_NAME:-}" = "schedule" ]; then
+  export PROPTEST_CASES=20000
+  unset -v PROPTEST_MAX_SHRINK_ITERS PROPTEST_DISABLE_FAILURE_PERSISTENCE
+else
+  unset -v PROPTEST_CASES PROPTEST_MAX_SHRINK_ITERS PROPTEST_DISABLE_FAILURE_PERSISTENCE
+fi
+cd "$ROOT/$WS_DIR"
 
 note() { printf 'rust-policy: %s\n' "$*" >&2; }
 
@@ -220,9 +232,27 @@ run_clippy() {
 
 run_test() {
   assert_toolchain || return 1
-  local log status=0
+  local log status=0 runner nx_profile="" nx_args=()
+  runner="$(profile test_runner)" || return 1
   log="$(mktemp)" || return 1
-  cargo test --workspace --locked ${extra[@]+"${extra[@]}"} 2>&1 | tee "$log" || status=$?
+  if [ "$runner" = "nextest" ]; then
+    if ! cargo nextest --version >/dev/null 2>&1; then
+      note "cargo-nextest is not installed (cargo install --locked cargo-nextest)"
+      rm -f "$log"
+      return 1
+    fi
+    if [ "${RUST_POLICY_CI_SCHEDULE:-0}" = "1" ] && [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${GITHUB_EVENT_NAME:-}" = "schedule" ]; then
+      nx_profile="$(profile nextest_nightly_profile)" || { rm -f "$log"; return 1; }
+      [ -n "$nx_profile" ] || nx_profile="$(profile nextest_ci_profile)" || { rm -f "$log"; return 1; }
+    else
+      nx_profile="$(profile nextest_ci_profile)" || { rm -f "$log"; return 1; }
+    fi
+    [ -n "$nx_profile" ] && nx_args=(--profile "$nx_profile")
+    cargo nextest run --workspace --locked ${nx_args[@]+"${nx_args[@]}"} ${extra[@]+"${extra[@]}"} || status=$?
+    cargo test --workspace --doc --locked ${extra[@]+"${extra[@]}"} 2>&1 | tee "$log" || status=$?
+  else
+    cargo test --workspace --locked ${extra[@]+"${extra[@]}"} 2>&1 | tee "$log" || status=$?
+  fi
   # Doctest lines look like: "test src/lib.rs - parse (line 12) ... ignored" (M26: use no_run instead).
   if grep -Eq '^test .+ \(line [0-9]+\)( - compile)? \.\.\. ignored' "$log"; then
     note "ignored doctests give no evidence; use no_run for examples that need an external environment"
@@ -261,7 +291,7 @@ run_deny() {
 }
 
 run_miri() {
-  local n pkgs=() selected pkg status=0 verbose
+  local n pkgs=() selected pkg status=0 verbose miri_flags miri_cases=16
   selected="$(profile miri_args)" || return 1
   read -r -a pkgs <<<"$selected"
   if [ ${#pkgs[@]} -eq 0 ]; then
@@ -274,11 +304,99 @@ run_miri() {
     return 1
   fi
   load_workspace || return 1
+  if [ "${MIRI_TREE_BORROWS:-0}" = "1" ]; then
+    miri_cases=64
+  fi
+  miri_flags="-Zmiri-env-forward=PROPTEST_DISABLE_FAILURE_PERSISTENCE -Zmiri-env-forward=PROPTEST_CASES"
+  cargo "+$n" miri setup || return 1
   # Tests Miri cannot run use #[cfg_attr(miri, ignore = "reason")].
   for pkg in ${pkgs[@]+"${pkgs[@]}"}; do
     [ "$pkg" = -p ] && continue
     select_package_features "$pkg" || return 1
-    cargo "+$n" miri test --locked -p "$pkg" ${qualified_extra[@]+"${qualified_extra[@]}"} || status=$?
+    PROPTEST_DISABLE_FAILURE_PERSISTENCE=true PROPTEST_CASES="$miri_cases" MIRIFLAGS="$miri_flags" \
+      cargo "+$n" miri test --locked -p "$pkg" ${qualified_extra[@]+"${qualified_extra[@]}"} || status=$?
+    if [ "${MIRI_TREE_BORROWS:-0}" = "1" ]; then
+      PROPTEST_DISABLE_FAILURE_PERSISTENCE=true PROPTEST_CASES="$miri_cases" \
+        MIRIFLAGS="$miri_flags -Zmiri-tree-borrows -Zmiri-strict-provenance" \
+        cargo "+$n" miri test --locked -p "$pkg" ${qualified_extra[@]+"${qualified_extra[@]}"} || status=$?
+    fi
+  done
+  return "$status"
+}
+
+run_fuzz() {
+  local n verbose triple sanitizer seconds is_schedule=false targets_text line fdir ftarget status=0
+  local pairs=() san_args=() corpus_dir run_rc
+  if [ ${#extra[@]} -eq 2 ]; then
+    pairs=("${extra[0]} ${extra[1]}")
+  elif [ ${#extra[@]} -eq 0 ]; then
+    targets_text="$(profile fuzz_targets)" || return 1
+    while IFS= read -r line; do
+      [ -n "$line" ] && pairs+=("$line")
+    done <<<"$targets_text"
+    if [ ${#pairs[@]} -eq 0 ]; then
+      note "no fuzz targets configured, so fuzz has nothing to run"
+      return 0
+    fi
+  else
+    note 'fuzz accepts either no arguments or <dir> <target>'
+    return 64
+  fi
+  n="${NIGHTLY:-$(profile nightly)}" || return 1
+  if [ -z "$n" ] || ! verbose="$(rustc "+$n" -vV)" || ! grep -Eq '^release: .*nightly' <<<"$verbose"; then
+    note "the pinned nightly $n is not installed (rustup toolchain install $n)"
+    return 1
+  fi
+  if ! RUSTUP_TOOLCHAIN="$n" cargo fuzz --version >/dev/null 2>&1; then
+    note "cargo-fuzz is not installed (cargo install --locked cargo-fuzz@0.13.2)"
+    return 1
+  fi
+  triple="${FUZZ_TARGET_TRIPLE:-$(sed -n 's/^host: //p' <<<"$verbose")}"
+  [ -n "$triple" ] || triple="x86_64-unknown-linux-gnu"
+  sanitizer="$(profile fuzz_sanitizer)" || return 1
+  seconds="$(profile fuzz_nightly_seconds)" || return 1
+  [ "$sanitizer" = "none" ] && san_args=(--sanitizer none)
+  if [ "${RUST_POLICY_CI_SCHEDULE:-0}" = "1" ] && [ "${GITHUB_ACTIONS:-}" = "true" ] && [ "${GITHUB_EVENT_NAME:-}" = "schedule" ]; then
+    is_schedule=true
+  fi
+  for line in "${pairs[@]}"; do
+    fdir="${line%% *}"
+    ftarget="${line#* }"
+    if [ -z "$fdir" ] || [ -z "$ftarget" ] || [ ! -f "$ROOT/$fdir/Cargo.toml" ]; then
+      note "fuzz target manifest missing: $fdir/Cargo.toml ($ftarget)"
+      status=1
+      continue
+    fi
+    corpus_dir="$ROOT/$fdir/corpus/$ftarget"
+    mkdir -p "$corpus_dir"
+    if [ "$is_schedule" = true ]; then
+      run_rc=0
+      RUSTUP_TOOLCHAIN="$n" cargo fuzz run \
+        --fuzz-dir "$ROOT/$fdir" \
+        --target "$triple" \
+        ${san_args[@]+"${san_args[@]}"} \
+        "$ftarget" -- \
+        -max_total_time="$seconds" \
+        -rss_limit_mb=4096 || run_rc=$?
+      if [ "$run_rc" -ne 0 ]; then
+        status="$run_rc"
+      elif [ -n "$(ls -A "$corpus_dir")" ]; then
+        RUSTUP_TOOLCHAIN="$n" cargo fuzz cmin \
+          --fuzz-dir "$ROOT/$fdir" \
+          --target "$triple" \
+          ${san_args[@]+"${san_args[@]}"} \
+          "$ftarget" || status=$?
+      fi
+    else
+      if [ -z "$(ls -A "$corpus_dir")" ]; then
+        note "warning: fuzz corpus $fdir/corpus/$ftarget is empty; commit seed inputs or run nightly fuzzing"
+      fi
+      RUSTUP_TOOLCHAIN="$n" cargo fuzz run \
+        --fuzz-dir "$ROOT/$fdir" \
+        --target "$triple" \
+        ${san_args[@]+"${san_args[@]}"} \
+        "$ftarget" -- -runs=0 || status=$?
+    fi
   done
   return "$status"
 }
@@ -340,7 +458,7 @@ run_ci() {
   run_conformance || return 1
   feature_text="$(profile feature_args)" || return 1
   while IFS= read -r set_args; do sets+=("$set_args"); done <<<"$feature_text"
-  for step in fmt clippy test doc msrv deny miri ratchet; do
+  for step in fmt clippy test doc msrv deny miri fuzz ratchet; do
     run="$(profile "run_$step")" || return 1
     [ "$run" = true ] || { note "== $step (not adopted yet)"; continue; }
     case "$step" in
@@ -389,7 +507,7 @@ run_steps() {
 }
 
 case "$cmd" in
-  fmt|clippy|test|doc|msrv|deny|miri|ratchet|conformance|ci) "run_$cmd" ;;
+  fmt|clippy|test|doc|msrv|deny|miri|fuzz|ratchet|conformance|ci) "run_$cmd" ;;
   fast) run_steps fmt clippy test doc ;;
   full) run_steps fmt clippy test doc msrv deny ;;
   *) usage ;;

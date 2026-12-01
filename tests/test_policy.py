@@ -2,8 +2,12 @@
 import datetime
 import importlib.util
 import json
+import pathlib
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import tomllib
 import unittest
 
@@ -1235,6 +1239,274 @@ class SecurityRegressions(unittest.TestCase):
         rc_p, out_p = self.run_check(r_pub)
         self.assertEqual(rc_p, 1, out_p)
         self.assertIn("error: P12", out_p)
+
+    def test_v140_pure_crates_fuzz_nextest_clippy_snapshots_and_issue_comment(self):
+        def assert_clean(mutate):
+            r = consumer()
+            mutate(r)
+            rc, out = self.run_check(r)
+            self.assertEqual(rc, 0, out)
+
+        # 1. crates.pure passes for clean pure crate, fails when depending on impure runtime crate, allows dev-deps
+        r_pure = consumer()
+        edit(r_pure, "rust-policy.toml", lambda t: t.replace("[crates]\n", '[crates]\npure = ["crates/core"]\n'))
+        rc, out = self.run_check(r_pure)
+        self.assertEqual(rc, 0, out)
+        # Create a local stub workspace member named "tokio" to simulate impure dependency without network
+        edit(r_pure, "crates/tokio/Cargo.toml", lambda _: '[package]\nname = "tokio"\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.85"\n\n[lints]\nworkspace = true\n')
+        edit(r_pure, "crates/tokio/src/lib.rs", lambda _: "#![forbid(unsafe_code)]\n")
+        edit(r_pure, "Cargo.toml", lambda t: t.replace('"crates/app"]', '"crates/app", "crates/tokio"]'))
+        # dev-dependency on tokio is allowed in pure crate
+        edit(r_pure, "crates/core/Cargo.toml", lambda t: t + '\n[dev-dependencies]\ntokio = { path = "../tokio" }\n')
+        rc_dev, out_dev = self.run_check(r_pure)
+        self.assertEqual(rc_dev, 0, out_dev)
+        # optional normal dependency on tokio must also fail P07
+        edit(
+            r_pure,
+            "crates/core/Cargo.toml",
+            lambda t: t.replace(
+                '[dev-dependencies]\ntokio = { path = "../tokio" }',
+                '[dependencies]\ntokio = { path = "../tokio", optional = true }',
+            ),
+        )
+        rc_opt, out_opt = self.run_check(r_pure)
+        self.assertEqual(rc_opt, 1, out_opt)
+        self.assertIn("error: P07", out_opt)
+        self.assertIn("tokio", out_opt)
+        # non-optional normal dependency on tokio fails P07
+        edit(
+            r_pure,
+            "crates/core/Cargo.toml",
+            lambda t: t.replace('tokio = { path = "../tokio", optional = true }', 'tokio = { path = "../tokio" }'),
+        )
+        rc_impure, out_impure = self.run_check(r_pure)
+        self.assertEqual(rc_impure, 1, out_impure)
+        self.assertIn("error: P07", out_impure)
+        self.assertIn("tokio", out_impure)
+
+        # 2. [fuzz] dirs exempts standalone fuzz manifest from P17 nested error
+        r_fuzz = consumer()
+        edit(r_fuzz, "fuzz/Cargo.toml", lambda _: '[package]\nname = "fuzz-pkg"\nversion = "0.0.0"\nedition = "2024"\n')
+        edit(r_fuzz, "fuzz/src/lib.rs", lambda _: "")
+        rc_f1, out_f1 = self.run_check(r_fuzz)
+        self.assertEqual(rc_f1, 1, out_f1)
+        self.assertIn("error: P17", out_f1)
+        edit(r_fuzz, "rust-policy.toml", lambda t: t + '\n[fuzz]\ndirs = ["fuzz"]\n')
+        rc_f2, out_f2 = self.run_check(r_fuzz)
+        self.assertEqual(rc_f2, 0, out_f2)
+
+        # 3. .config/nextest.toml protected by CODEOWNERS (P16) and checked by P05
+        r_nx = consumer()
+        edit(r_nx, ".github/CODEOWNERS", lambda t: t.replace("nextest.toml           @mbras/rust-policy-owners\n", ""))
+        rc_nx0, out_nx0 = self.run_check(r_nx)
+        self.assertEqual(rc_nx0, 1, out_nx0)
+        self.assertIn("error: P16", out_nx0)
+
+        self.assertFinding(
+            lambda r: edit(r, ".config/nextest.toml", lambda _: '[profile.default]\ndefault-filter = "not test(slow)"\n'),
+            "P05",
+        )
+        self.assertFinding(
+            lambda r: edit(r, ".config/nextest.toml", lambda _: '[profile.ci]\nretries = 2\n'),
+            "P05",
+        )
+        assert_clean(
+            lambda r: (
+                edit(r, ".config/nextest.toml", lambda _: '[profile.ci]\nretries = 2\n'),
+                edit(r, "docs/rust-policy/exceptions.toml", lambda t: t + exc("EXC-0001", "cargo-config", "P05", "nextest.profile.ci.retries")),
+            )
+        )
+
+        # 4. [test] runner validation
+        r_tr = consumer()
+        edit(r_tr, "rust-policy.toml", lambda t: t + '\n[test]\nrunner = "nextest"\n')
+        commit(r_tr)
+        g = policy(r_tr, "get", "test_runner")
+        self.assertEqual(g.returncode, 0, g.stderr)
+        self.assertEqual(g.stdout.strip(), "nextest")
+        self.assertFinding(
+            lambda r: edit(r, "rust-policy.toml", lambda t: t + '\n[test]\nrunner = "bogus"\n'),
+            "P00",
+        )
+
+        # 5. clippy.toml validation (reason required on disallowed-*, msrv forbidden)
+        self.assertFinding(
+            lambda r: edit(r, "clippy.toml", lambda _: 'disallowed-methods = ["std::env::var"]\n'),
+            "P06",
+        )
+        self.assertFinding(
+            lambda r: edit(r, "clippy.toml", lambda _: 'msrv = "1.85"\n'),
+            "P06",
+        )
+        assert_clean(
+            lambda r: edit(r, "clippy.toml", lambda _: 'disallowed-methods = [{ path = "std::env::var", reason = "use typed config" }]\n'),
+        )
+
+        # 6. Pending snapshots rejected by P17
+        self.assertFinding(
+            lambda r: edit(r, "crates/core/tests/snapshots/a.snap.new", lambda _: "pending\n"),
+            "P17",
+        )
+        self.assertFinding(
+            lambda r: edit(r, "crates/core/tests/b.pending-snap", lambda _: "pending\n"),
+            "P17",
+        )
+
+        # 7. P15 blocks issue_comment without workflow exception
+        self.assertFinding(
+            lambda r: edit(r, ".github/workflows/bot.yml", lambda _: "name: bot\non: issue_comment\njobs: {}\n"),
+            "P15",
+        )
+        assert_clean(
+            lambda r: (
+                edit(r, ".github/workflows/bot.yml", lambda _: "name: bot\non: issue_comment\njobs: {}\n"),
+                edit(r, "docs/rust-policy/exceptions.toml", lambda t: t + exc("EXC-0001", "workflow", "P15", ".github/workflows/bot.yml")),
+            )
+        )
+
+        # 8. workspace.dir rejects traversal or nonexistent directory
+        self.assertFinding(
+            lambda r: edit(r, "rust-policy.toml", lambda t: t + '\n[workspace]\ndir = "../escape"\n'),
+            "P00",
+        )
+        self.assertFinding(
+            lambda r: edit(r, "rust-policy.toml", lambda t: t + '\n[workspace]\ndir = "missing-subdir"\n'),
+            "P00",
+        )
+
+    def test_v140_fuzz_autodiscovery_and_nextest_overrides(self):
+        # 1. nextest [[profile.*.overrides]] retries and default-filter fail P05 unless exempted
+        self.assertFinding(
+            lambda r: edit(r, ".config/nextest.toml", lambda _: '[profile.ci]\nfail-fast = false\n[[profile.ci.overrides]]\nfilter = "all()"\nretries = 2\n'),
+            "P05",
+        )
+        self.assertFinding(
+            lambda r: edit(r, ".config/nextest.toml", lambda _: '[profile.ci]\n[[profile.ci.overrides]]\nfilter = "all()"\nretries = { backoff = "fixed", count = 1 }\n'),
+            "P05",
+        )
+        self.assertFinding(
+            lambda r: edit(r, ".config/nextest.toml", lambda _: '[profile.ci]\n[[profile.ci.overrides]]\ndefault-filter = "none()"\n'),
+            "P05",
+        )
+        r_ov_ok = consumer()
+        edit(r_ov_ok, ".config/nextest.toml", lambda _: '[profile.ci]\n[[profile.ci.overrides]]\nfilter = "test(flaky)"\nretries = 1\n')
+        edit(r_ov_ok, "docs/rust-policy/exceptions.toml", lambda t: t + exc("EXC-0001", "cargo-config", "P05", "nextest.profile.ci.overrides.retries"))
+        rc_ov, out_ov = self.run_check(r_ov_ok)
+        self.assertEqual(rc_ov, 0, out_ov)
+
+        # 2. nextest_ci_profile and nextest_nightly_profile detection
+        r_nxp = consumer()
+        edit(r_nxp, ".config/nextest.toml", lambda _: '[profile.ci]\nfail-fast = false\nretries = 0\n\n[profile.nightly]\nfail-fast = false\nretries = 0\n')
+        commit(r_nxp)
+        self.assertEqual(policy(r_nxp, "get", "nextest_ci_profile").stdout.strip(), "ci")
+        self.assertEqual(policy(r_nxp, "get", "nextest_nightly_profile").stdout.strip(), "nightly")
+
+        # 3. [fuzz] auto-discovers [[bin]] targets, enforces P14 fuzz/Cargo.lock, validates sanitizer/nightly_seconds
+        r_fz = consumer()
+        edit(r_fz, "fuzz/Cargo.toml", lambda _: '[package]\nname = "fuzz-pkg"\nversion = "0.0.0"\nedition = "2024"\n\n[[bin]]\nname = "fuzz_codec"\npath = "fuzz_targets/fuzz_codec.rs"\n')
+        edit(r_fz, "fuzz/fuzz_targets/fuzz_codec.rs", lambda _: "fn main() {}\n")
+        edit(r_fz, "rust-policy.toml", lambda t: t.replace(
+            '"miri"]', '"miri", "fuzz"]'
+        ) + '\n[fuzz]\ndirs = ["fuzz"]\nnightly_seconds = 300\n')
+        # Missing fuzz/Cargo.lock fails P14 when fuzz is adopted
+        rc_nolock, out_nolock = self.run_check(r_fz)
+        self.assertEqual(rc_nolock, 1, out_nolock)
+        self.assertIn("error: P14", out_nolock)
+        self.assertIn("fuzz/Cargo.lock", out_nolock)
+
+        edit(r_fz, "fuzz/Cargo.lock", lambda _: "version = 4\n")
+        rc_fz_ok, out_fz_ok = self.run_check(r_fz)
+        self.assertEqual(rc_fz_ok, 0, out_fz_ok)
+        self.assertEqual(policy(r_fz, "get", "run_fuzz").stdout.strip(), "true")
+        self.assertEqual(policy(r_fz, "get", "fuzz_targets").stdout.strip(), "fuzz fuzz_codec")
+        self.assertEqual(json.loads(policy(r_fz, "get", "fuzz_matrix").stdout), [{"dir": "fuzz", "target": "fuzz_codec"}])
+        self.assertEqual(policy(r_fz, "get", "fuzz_nightly_seconds").stdout.strip(), "300")
+
+        # sanitizer = "none" rejected when crates.unsafe_allowed is non-empty
+        edit(r_fz, "rust-policy.toml", lambda t: t + 'sanitizer = "none"\n')
+        rc_san, out_san = self.run_check(r_fz)
+        self.assertEqual(rc_san, 1, out_san)
+        self.assertIn("error: P00", out_san)
+        self.assertIn('sanitizer = "none"', out_san)
+
+        # nightly_seconds out of bounds fails P00
+        edit(r_fz, "rust-policy.toml", lambda t: t.replace('sanitizer = "none"\n', '').replace("nightly_seconds = 300", "nightly_seconds = 10"))
+        rc_sec, out_sec = self.run_check(r_fz)
+        self.assertEqual(rc_sec, 1, out_sec)
+        self.assertIn("error: P00", out_sec)
+
+        # fuzz dir with no [[bin]] fails P00 when fuzz is adopted
+        r_empty = consumer()
+        edit(r_empty, "fuzz/Cargo.toml", lambda _: '[package]\nname = "fuzz-empty"\nversion = "0.0.0"\nedition = "2024"\n')
+        edit(r_empty, "fuzz/Cargo.lock", lambda _: "version = 4\n")
+        edit(r_empty, "rust-policy.toml", lambda t: t.replace('"miri"]', '"miri", "fuzz"]') + '\n[fuzz]\ndirs = ["fuzz"]\n')
+        rc_em, out_em = self.run_check(r_empty)
+        self.assertEqual(rc_em, 1, out_em)
+        self.assertIn("error: P00", out_em)
+        self.assertIn("no [[bin]]", out_em)
+
+    def test_v140_polyglot_ratchet_resolves_workspace_relative_spans(self):
+        with tempfile.TemporaryDirectory(prefix="rp-poly-ratchet-") as td:
+            r = pathlib.Path(td)
+            (r / "rust/core/src").mkdir(parents=True)
+            (r / "rust/Cargo.toml").write_text('[workspace]\nresolver = "3"\nmembers = ["core"]\n')
+            (r / "rust/core/Cargo.toml").write_text(
+                '[package]\nname = "poly-core"\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.85"\n'
+            )
+            (r / "rust/core/src/lib.rs").write_text("pub fn a() {}\npub fn b() {}\n")
+            (r / "rust-policy.toml").write_text(
+                'schema = 1\n[policy]\nowners = ["@org/core"]\n[workspace]\ndir = "rust"\n'
+                '[toolchain]\nstable = "1.97.0"\nmsrv = "1.85"\nedition = "2024"\n'
+                '[crates]\nlibraries = ["rust/core"]\nunsafe_allowed = []\n'
+            )
+            (r / "docs/rust-policy").mkdir(parents=True)
+            (r / "docs/rust-policy/ratchet.toml").write_text(
+                '[[ratchet]]\nlint = "missing_docs"\npackage = "poly-core"\nexception = "EXC-0001"\n[ratchet.files]\n'
+            )
+            (r / ".rust-policy").mkdir(parents=True)
+            shutil.copy2(KIT / "tools/policy.py", r / ".rust-policy/policy.py")
+            subprocess.run(["git", "init", "-q", "-b", "main"], cwd=r, check=True)
+            subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=r / "rust", check=True, capture_output=True)
+
+            manifest_abs = str((r / "rust/core/Cargo.toml").resolve())
+            diag = "\n".join([
+                json.dumps({
+                    "reason": "compiler-message",
+                    "manifest_path": manifest_abs,
+                    "message": {
+                        "level": "warning",
+                        "code": {"code": "missing_docs"},
+                        "spans": [{"file_name": "core/src/lib.rs", "is_primary": True, "line_start": 1, "column_start": 1}],
+                    },
+                }),
+                json.dumps({
+                    "reason": "compiler-message",
+                    "manifest_path": manifest_abs,
+                    "message": {
+                        "level": "warning",
+                        "code": {"code": "missing_docs"},
+                        "spans": [{"file_name": "core/src/lib.rs", "is_primary": True, "line_start": 2, "column_start": 1}],
+                    },
+                }),
+                json.dumps({"reason": "build-finished", "success": True}),
+            ]) + "\n"
+            diag_file = r / "clippy.json"
+            diag_file.write_text(diag)
+
+            # With 0 allowance, workspace-relative spans must be counted and fail the ratchet
+            res_fail = policy(r, "ratchet", str(diag_file))
+            self.assertEqual(res_fail.returncode, 1, res_fail.stdout + res_fail.stderr)
+            self.assertIn("rust/core/src/lib.rs: 2 missing_docs warnings, ratchet allows 0", res_fail.stderr)
+
+            # --init must record repo-relative path rust/core/src/lib.rs = 2
+            res_init = policy(r, "ratchet", str(diag_file), "--init")
+            self.assertEqual(res_init.returncode, 0, res_init.stdout + res_init.stderr)
+            rat = tomllib.loads((r / "docs/rust-policy/ratchet.toml").read_text())
+            self.assertEqual(rat["ratchet"][0]["files"], {"rust/core/src/lib.rs": 2})
+
+            # Subsequent check with identical diagnostics passes cleanly
+            res_ok = policy(r, "ratchet", str(diag_file))
+            self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
 
 
 class Tables(unittest.TestCase):

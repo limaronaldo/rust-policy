@@ -1,7 +1,16 @@
-# clippy.toml: project-owned Clippy configuration at the repository root (P06/P16).
+# clippy.toml: project-owned Clippy configuration at the repository or workspace root (P06/P16).
 # Prefer turning recurring review findings into deterministic Clippy rules rather than relying on
-# LLM review prompts (guide section 15).
-#
+# LLM review prompts (guide section 15). Every disallowed-* entry MUST include a non-empty `reason`
+# (enforced by P06). Do not duplicate `msrv` here; Cargo.toml `rust-version` is authoritative.
+
+# Keep test ergonomics smooth when adopting strict restriction lints (unwrap_used, expect_used, etc.):
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+
 # Examples (enable `clippy::disallowed_methods` / `clippy::disallowed_types` in [workspace.lints.clippy]):
 # disallowed-methods = [
 #   { path = "std::process::Command::new", reason = "use the project's audited command wrapper" },

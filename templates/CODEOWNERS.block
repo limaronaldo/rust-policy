@@ -11,6 +11,7 @@ clippy.toml            {owners}
 .clippy.toml           {owners}
 /deny.toml             {owners}
 .cargo/                {owners}
+nextest.toml           {owners}
 /.github/              {owners}
 /.claude/              {owners}
 /.codex/               {owners}

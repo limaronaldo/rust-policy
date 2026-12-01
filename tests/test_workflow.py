@@ -19,10 +19,10 @@ JOBS = WF["jobs"]
 GATE_CODE = JOBS["gate"]["steps"][0]["run"]
 
 
-def gate(results, run_miri="false", plan_outputs=True, off=()):
+def gate(results, run_miri="false", plan_outputs=True, off=(), run_fuzz="false"):
     needs = {j: {"result": "success", "outputs": {}} for j in JOBS if j != "gate"}
     if plan_outputs:
-        needs["plan"]["outputs"] = {"run_miri": run_miri, "run_ratchet": "false"} | {f"run_{j}": "false" for j in off}
+        needs["plan"]["outputs"] = {"run_miri": run_miri, "run_fuzz": run_fuzz, "run_ratchet": "false"} | {f"run_{j}": "false" for j in off}
     for j, r in results.items():
         needs[j]["result"] = r
     env = dict(os.environ, NEEDS=json.dumps(needs), GITHUB_STEP_SUMMARY=os.devnull)
@@ -39,7 +39,7 @@ class Workflow(unittest.TestCase):
                 self.assertLessEqual(set(job["permissions"].items()), {("contents", "read")})
                 for step in job["steps"]:
                     if "uses" in step:
-                        self.assertRegex(step["uses"], r"^[\w.-]+/[\w.-]+@[0-9a-f]{40}$")
+                        self.assertRegex(step["uses"], r"^[\w.-]+/[\w.-]+(/[\w.-]+)?@[0-9a-f]{40}$")
                         if step["uses"].startswith("actions/checkout@"):
                             self.assertIs(step["with"]["persist-credentials"], False)
                     if "run" in step:
@@ -113,7 +113,7 @@ class Workflow(unittest.TestCase):
                     self.assertNotEqual(r.returncode, 0)
 
     def test_toolchain_is_forced_by_environment(self):
-        for name in ("conformance", "fmt", "clippy", "test", "doc", "msrv", "deny", "miri"):
+        for name in ("conformance", "fmt", "clippy", "test", "doc", "msrv", "deny", "miri", "fuzz"):
             self.assertIn("RUSTUP_TOOLCHAIN", JOBS[name]["env"], name)
 
     def test_caller(self):
@@ -148,7 +148,7 @@ class Workflow(unittest.TestCase):
         self.assertEqual(doc_job["strategy"], {"fail-fast": False, "matrix": {"include": "${{ fromJSON(needs.plan.outputs.matrix) }}"}})
         doc_step = next(s for s in doc_job["steps"] if "check.sh doc" in s.get("run", ""))
         self.assertEqual(doc_step["env"]["FEATURE_ARGS"], "${{ matrix.args }}")
-        for name in ("clippy", "test", "doc", "msrv", "deny", "ratchet", "miri"):
+        for name in ("clippy", "test", "doc", "msrv", "deny", "ratchet", "miri", "fuzz"):
             with self.subTest(job=name):
                 steps = JOBS[name]["steps"]
                 last = steps[-1]
@@ -156,28 +156,59 @@ class Workflow(unittest.TestCase):
                 self.assertIn("POLICY_FILE_SUMS", last.get("run", ""))
                 self.assertIn("sha256sum --check --strict", last.get("run", ""))
 
+    def test_v140_plan_outputs_polyglot_cache_nextest_and_schedule_tier2(self):
+        plan_out = JOBS["plan"]["outputs"]
+        self.assertIn("workspace_dir", plan_out)
+        self.assertIn("test_runner", plan_out)
+        self.assertIn("run_fuzz", plan_out)
+        self.assertIn("fuzz_matrix", plan_out)
+        for name in ("clippy", "test", "doc", "msrv", "ratchet", "miri"):
+            cache = next(s for s in JOBS[name]["steps"] if s.get("uses", "").startswith("Swatinem/rust-cache@"))
+            self.assertEqual(cache["with"].get("workspaces"), "${{ needs.plan.outputs.workspace_dir }}", name)
+        nextest_step = next(s for s in JOBS["test"]["steps"] if s.get("name") == "Install cargo-nextest")
+        self.assertEqual(nextest_step.get("if"), "${{ needs.plan.outputs.test_runner == 'nextest' }}")
+        test_step = next(s for s in JOBS["test"]["steps"] if "check.sh test" in s.get("run", ""))
+        self.assertIn("schedule", test_step["env"].get("RUST_POLICY_CI_SCHEDULE", ""))
+        miri_step = next(s for s in JOBS["miri"]["steps"] if "check.sh miri" in s.get("run", ""))
+        self.assertIn("schedule", miri_step["env"].get("MIRI_TREE_BORROWS", ""))
+
+        fuzz_job = JOBS["fuzz"]
+        self.assertEqual(fuzz_job["runs-on"], "ubuntu-24.04")
+        self.assertEqual(fuzz_job["strategy"], {"fail-fast": False, "matrix": {"include": "${{ fromJSON(needs.plan.outputs.fuzz_matrix) }}"}})
+        restore = next(s for s in fuzz_job["steps"] if s.get("uses", "").startswith("actions/cache/restore@"))
+        self.assertIn("corpus", restore["with"]["path"])
+        fuzz_run = next(s for s in fuzz_job["steps"] if "check.sh fuzz" in s.get("run", ""))
+        self.assertIn("schedule", fuzz_run["env"].get("RUST_POLICY_CI_SCHEDULE", ""))
+        save = next(s for s in fuzz_job["steps"] if s.get("uses", "").startswith("actions/cache/save@"))
+        self.assertIn("schedule", save.get("if", ""))
+        self.assertIn("default_branch", save.get("if", ""))
+        upload = next(s for s in fuzz_job["steps"] if s.get("uses", "").startswith("actions/upload-artifact@"))
+        self.assertEqual(upload.get("if"), "${{ failure() }}")
+
 
 class Gate(unittest.TestCase):
     def test_truth_table(self):
         cases = [
-            ("all success, miri planned", {}, "true", 0),
-            ("miri skipped as planned", {"miri": "skipped"}, "false", 0),
-            ("miri skipped although planned", {"miri": "skipped"}, "true", 1),
-            ("miri failed", {"miri": "failure"}, "true", 1),
-            ("clippy skipped", {"clippy": "skipped", "miri": "skipped"}, "false", 1),
-            ("clippy failed", {"clippy": "failure", "miri": "skipped"}, "false", 1),
-            ("test cancelled", {"test": "cancelled", "miri": "skipped"}, "false", 1),
-            ("conformance failed", {"conformance": "failure", "miri": "skipped"}, "false", 1),
-            ("deny failed", {"deny": "failure", "miri": "skipped"}, "false", 1),
+            ("all success, miri planned", {}, "true", "false", 0),
+            ("miri skipped as planned", {"miri": "skipped", "fuzz": "skipped"}, "false", "false", 0),
+            ("miri skipped although planned", {"miri": "skipped", "fuzz": "skipped"}, "true", "false", 1),
+            ("fuzz skipped although planned", {"miri": "skipped", "fuzz": "skipped"}, "false", "true", 1),
+            ("fuzz failed", {"miri": "skipped", "fuzz": "failure"}, "false", "true", 1),
+            ("miri failed", {"miri": "failure", "fuzz": "skipped"}, "true", "false", 1),
+            ("clippy skipped", {"clippy": "skipped", "miri": "skipped", "fuzz": "skipped"}, "false", "false", 1),
+            ("clippy failed", {"clippy": "failure", "miri": "skipped", "fuzz": "skipped"}, "false", "false", 1),
+            ("test cancelled", {"test": "cancelled", "miri": "skipped", "fuzz": "skipped"}, "false", "false", 1),
+            ("conformance failed", {"conformance": "failure", "miri": "skipped", "fuzz": "skipped"}, "false", "false", 1),
+            ("deny failed", {"deny": "failure", "miri": "skipped", "fuzz": "skipped"}, "false", "false", 1),
         ]
-        for name, results, run_miri, want in cases:
+        for name, results, run_miri, run_fuzz, want in cases:
             with self.subTest(name):
-                self.assertEqual(gate(results, run_miri), want)
+                self.assertEqual(gate(results, run_miri, run_fuzz=run_fuzz), want)
 
     def test_planned_off_checks_may_skip(self):
-        self.assertEqual(gate({"test": "skipped", "msrv": "skipped", "miri": "skipped", "ratchet": "skipped"}, off=("test", "msrv")), 0)
-        self.assertEqual(gate({"test": "skipped", "miri": "skipped", "ratchet": "skipped"}, off=("msrv",)), 1)
-        self.assertEqual(gate({"conformance": "skipped", "miri": "skipped", "ratchet": "skipped"}, off=("conformance",)), 1)
+        self.assertEqual(gate({"test": "skipped", "msrv": "skipped", "miri": "skipped", "fuzz": "skipped", "ratchet": "skipped"}, off=("test", "msrv")), 0)
+        self.assertEqual(gate({"test": "skipped", "miri": "skipped", "fuzz": "skipped", "ratchet": "skipped"}, off=("msrv",)), 1)
+        self.assertEqual(gate({"conformance": "skipped", "miri": "skipped", "fuzz": "skipped", "ratchet": "skipped"}, off=("conformance",)), 1)
 
     def test_plan_failure_blocks_even_if_miri_skipped(self):
         skipped = {j: "skipped" for j in JOBS if j not in ("gate", "plan")}

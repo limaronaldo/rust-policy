@@ -21,6 +21,16 @@ private = { ignore = true }
 multiple-versions = "warn"
 wildcards = "deny"
 allow-wildcard-paths = true
+# Opt-in architecture & supply-chain guardrails (uncomment and tailor to the workspace):
+# deny = [
+#   # Anti-Corruption Layer (ACL): restrict external SDKs to a dedicated adapter crate.
+#   # { crate = "stripe-sdk", wrappers = ["adapter-stripe"] },
+#   # Prefer pure-Rust TLS (rustls) over OpenSSL / platform native-tls.
+#   # { crate = "openssl-sys", reason = "use rustls instead of native OpenSSL" },
+#   # { crate = "native-tls", reason = "use rustls instead of platform native-tls" },
+#   # Avoid kitchen-sink Tokio features; enable only the features each crate uses.
+#   # { crate = "tokio", deny-features = ["full"], reason = "select explicit tokio features" },
+# ]
 
 [sources]
 unknown-registry = "deny"

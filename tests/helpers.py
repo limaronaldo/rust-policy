@@ -69,7 +69,7 @@ def minimal_consumer():
             "# no default owner on purpose\n/.github/** @org/core\nAGENTS.md @org/core\nCLAUDE.md @org/core\n"
             "AGENTS.override.md @org/core\n/rust-policy.toml @org/core\nrust-toolchain.toml @org/core\n"
             "rustfmt.toml @org/core\n.rustfmt.toml @org/core\nclippy.toml @org/core\n.clippy.toml @org/core\n"
-            "/deny.toml @org/core\n.cargo/ @org/core\n/.claude/ @org/core\n/.codex/ @org/core\n/.opencode/ @org/core\n"
+            "/deny.toml @org/core\n.cargo/ @org/core\nnextest.toml @org/core\n/.claude/ @org/core\n/.codex/ @org/core\n/.opencode/ @org/core\n"
             "/.rust-policy/ @org/core\n/docs/rust-policy/ @org/core\n/CODEOWNERS @org/core\n/docs/CODEOWNERS @org/core\n"
             "/.gitattributes @org/core\nbuild.rs @org/core\n/opencode.json @org/core\n")
         (repo / "AGENTS.md").write_text("# Project harness\nRead docs/harness first.\n")

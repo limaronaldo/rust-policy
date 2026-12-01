@@ -2,7 +2,7 @@
 
 The central repository that adopts the Rust Super Guide across MBRAS repositories. It owns the guide,
 the reusable CI workflow, the tools every consumer runs, the templates the installer writes, the
-ruleset, and the tests that prove all of it. Version 1.2.0, guide 1.3.0.
+ruleset, and the tests that prove all of it. Version 1.4.0, guide 1.4.0.
 
 ## How it works
 
@@ -38,10 +38,10 @@ library crates, crates allowed to use unsafe) and its deviations in
 | Path | Purpose |
 | --- | --- |
 | `VERSION`, `CHANGELOG.md` | Kit version; consumers record it in `.rust-policy/lock.toml` |
-| `guide/rust-guide.md` | Canonical guide, version 1.2.1, MUST ids M01 to M33 |
+| `guide/rust-guide.md` | Canonical guide, version 1.4.0, MUST ids M01 to M34 |
 | `guide/rules.toml` | Per MUST id: enforced by CI, review or both; whether an exception is allowed |
 | `tools/check.sh` | The command runner for CI, humans and agents |
-| `tools/policy.py` | Profile validation, CI plan, managed-file verification, conformance P00 to P18 |
+| `tools/policy.py` | Profile validation, CI plan, managed-file verification, conformance P00 to P19 |
 | `templates/` | Everything `install.py` writes into a consumer |
 | `.github/workflows/rust-ci.yml` | The reusable workflow, with the managed sums block |
 | `.github/workflows/self-test.yml` | Runs `tests/run.sh` on this repository |
@@ -55,9 +55,9 @@ library crates, crates allowed to use unsafe) and its deviations in
 
 ## Adopt in a repository
 
-Prerequisites: Python 3.11 or newer (`tomllib`), git, rustup, and a repository whose `Cargo.toml`
-(workspace or package) is at the root. Repositories with Rust in a subdirectory are not supported
-in 1.2.0. Instruction files managed in full mode must be regular files. Minimal/external mode
+Prerequisites: Python 3.11 or newer (`tomllib`), git, rustup, and a repository with a `Cargo.toml`
+(at the root, or in a subdirectory via `[workspace] dir = "rust"` / `--workspace-dir rust`).
+Instruction files managed in full mode must be regular files. Minimal/external mode
 leaves its existing instruction-file symlinks alone. Every managed write rejects symlinked
 destinations or ancestor directories, and the installer validates its planned writes before applying them.
 

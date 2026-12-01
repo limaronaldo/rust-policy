@@ -39,6 +39,18 @@ def main(argv):
         if f"BEGIN rust-policy {kit.VERSION} " not in kit.text(src):
             print(f"{src}: the BEGIN line must carry version {kit.VERSION}", file=sys.stderr)
             return 1
+    guide_text = kit.text("guide/rust-guide.md")
+    if f"Revision {kit.GUIDE_VERSION}:" not in guide_text:
+        print(f"guide/rust-guide.md: expected `Revision {kit.GUIDE_VERSION}:` to match guide/rules.toml", file=sys.stderr)
+        return 1
+    readme_text = kit.text("README.md")
+    if f"Version {kit.VERSION}, guide {kit.GUIDE_VERSION}." not in readme_text:
+        print(f"README.md: expected `Version {kit.VERSION}, guide {kit.GUIDE_VERSION}.`", file=sys.stderr)
+        return 1
+    changelog_text = kit.text("CHANGELOG.md")
+    if f"## {kit.VERSION} " not in changelog_text:
+        print(f"CHANGELOG.md: missing heading for `## {kit.VERSION} `", file=sys.stderr)
+        return 1
     if argv == ["--check"]:
         if new != wf:
             print("rust-ci.yml is stale: run scripts/release.py", file=sys.stderr)

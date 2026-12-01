@@ -48,6 +48,8 @@ marked (r2) were found by the council's adversarial review of the first candidat
 | Raise a ratchet, remove it with warnings left, or hide occurrences with `#[allow]` (1.1) | P18; `--force-warn` in every configured feature/OS row of the ratchet step | tested |
 | Exempt an unsafe crate from Miri (1.1) | an M17 exception naming the alternative check | tested |
 | Edit `.rust-policy/` in `--mode minimal` (1.1) | the project's CODEOWNERS (P16 reports it if unowned); P01 compares with the lock only | review |
+| Skip/retry tests via `.config/nextest.toml` (`default-filter`, `retries`, `[[profile.*.overrides]]`) or `NEXTEST_*` / `PROPTEST_*` env vars (1.4) | P16 CODEOWNERS on `nextest.toml`, P05 validation of profiles and overrides, `check.sh` sanitization of `NEXTEST_*` and `PROPTEST_*` | tested |
+| Add a dead fuzz target or leave `fuzz/Cargo.lock` uncommitted after adopting `"fuzz"` (1.4) | `policy.py` auto-discovers every `[[bin]]` in `fuzz.dirs` into `fuzz_matrix`, enforces `P14` on `fuzz/Cargo.lock`, and forbids `sanitizer = "none"` when `crates.unsafe_allowed` is non-empty | tested |
 
 The strongest remaining control for the "review" rows is an organization required workflow, which
 runs from this repository regardless of the pull request's files (Enterprise Cloud; see
