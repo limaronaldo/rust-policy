@@ -438,9 +438,10 @@ class Install(unittest.TestCase):
 
         subprocess.run(["git", "add", "-A"], cwd=poly, check=True)
         subprocess.run(["git", "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "adopt"], cwd=poly, check=True)
+        env = {k: v for k, v in os.environ.items() if k != "GITHUB_ACTIONS"}
         chk = subprocess.run(
             [sys.executable, "-I", ".rust-policy/policy.py", "check"],
-            cwd=poly, capture_output=True, text=True,
+            cwd=poly, env=env, capture_output=True, text=True,
         )
         self.assertEqual(chk.returncode, 0, chk.stdout + chk.stderr)
 
