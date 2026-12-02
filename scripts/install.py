@@ -388,7 +388,7 @@ def main():
     ap.add_argument("--owners", required=True, help="code owners of the policy surface, e.g. @mbras/rust-policy-owners")
     ap.add_argument("--reviewers", help="human team that owns everything else (adds `* TEAM` before the managed block)")
     ap.add_argument("--policy-sha", help="40-hex commit of this repository to pin (default: HEAD when clean)")
-    ap.add_argument("--stable", default="1.97.0", help="exact stable toolchain for new profiles")
+    ap.add_argument("--stable", default="1.100.1", help="exact stable toolchain for new profiles")
     ap.add_argument("--msrv"), ap.add_argument("--edition")
     ap.add_argument("--nightly", default=DEFAULT_NIGHTLY, help="pinned nightly for Miri in new profiles")
     ap.add_argument("--libraries", help="comma-separated library crate paths (default: every crate with a lib target)")
@@ -566,7 +566,7 @@ def finish(repo, args, sha, profile, meta, minimal, optional, has_blocks, ws_dir
     if owners != [args.owners]:
         print(f"  todo: rust-policy.toml policy.owners is {owners}; set it to [\"{args.owners}\"] to match CODEOWNERS")
     todo = cargo_edits(repo, meta, ws_dir=ws_dir) if not minimal else \
-        [f"{ws_rel('Cargo.toml', ws_dir)}: lint tables are optional in minimal mode; check.sh forbids the three baseline lints on the command line"]
+        [f"{ws_rel('Cargo.toml', ws_dir)}: lint tables are optional in minimal mode; check.sh forbids the four baseline lints on the command line"]
     if minimal and not any(repo.read(p) is not None for p in (".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS")):
         todo.append(".github/CODEOWNERS: add CODEOWNERS covering the policy surface for policy.owners (required by P16)")
     for path, p in members(root, meta).items():

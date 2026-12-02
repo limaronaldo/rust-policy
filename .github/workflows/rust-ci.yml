@@ -17,18 +17,18 @@ env:
   CARGO_NET_RETRY: "10"
   RUST_BACKTRACE: "1"
   # BEGIN managed sums (scripts/release.py writes this block; do not edit by hand)
-  POLICY_VERSION: "1.4.1"
+  POLICY_VERSION: "1.5.0"
   POLICY_REPO: "limaronaldo/rust-policy"
   POLICY_FILE_SUMS: |
-    2681a041487c4ea5dcb5513252f7a2d7182728043eb68dd14791cfab54f03eba  .rust-policy/check.sh
-    f48b2ffd0a247bdf57d4a966f59ce256fbcabd966011601d5810f866ba1fa220  .rust-policy/policy.py
-    2d4267a4761de472d79a1db8ad7b7ef838aa2fb8ba1ec26588859025af321215  docs/rust-policy/guide.md
+    ff5ad7fdc3acba885861419fde8b4e8244948778f6c9c9bbec38bfcc2ef52bd6  .rust-policy/check.sh
+    6d2c6086487ef2a2905e99ceb8391b9dd04cc044aae3824add947771e19f8881  .rust-policy/policy.py
+    8dced95848092b26011a6f03715c06b2a23de411fc3eef4a3b4db7dff9824a75  docs/rust-policy/guide.md
     3995cf67c5b9b34c81196fb3bfc3107c48a30a26423766bac7ba05794b2da520  .claude/agents/rust-reviewer.md
     9c2cb660d9b6220967255e54a4aba34e77e5b4fe7f87619162cc4d447a99107c  .codex/agents/rust-reviewer.toml
-    65900bf2a53ef8e0a8480f43e6ea4449702ee782b4820e1fc1d326bd0aceb17c  docs/rust-policy/AGENTS.rust.md
+    03cb1cdb1cd414e30ff32732adea0e2736286a03f5090e772b6cc65f21cd2f99  docs/rust-policy/AGENTS.rust.md
   POLICY_BLOCK_SUMS: |
-    65900bf2a53ef8e0a8480f43e6ea4449702ee782b4820e1fc1d326bd0aceb17c  AGENTS.md
-    b7dd046e1187db461576aae9c003e66872d87cf7ee9c6f9b32ab7168d0ece496  CLAUDE.md
+    03cb1cdb1cd414e30ff32732adea0e2736286a03f5090e772b6cc65f21cd2f99  AGENTS.md
+    4f02ccac9db042cd009b3b96d8470cb5c9fafd8b66f55ac6439777482e42da38  CLAUDE.md
   POLICY_CALLER_SUM: "7127d64cc0a1851fcb4d178b4869885ead30939f676488f3ea8a3ebc14994ab8"
   # END managed sums
 
@@ -193,9 +193,9 @@ jobs:
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - name: Install cargo-nextest
         if: ${{ needs.plan.outputs.test_runner == 'nextest' }}
-        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
-          tool: cargo-nextest@0.9.97
+          tool: cargo-nextest@0.9.152
       - name: Tests and doctests
         env:
           FEATURE_ARGS: ${{ matrix.args }}
@@ -300,7 +300,7 @@ jobs:
         run: printf '%s' "$POLICY_FILE_SUMS" | sha256sum --check --strict --ignore-missing
       - name: Install toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
-      - uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-deny@0.20.2
       - name: Advisories, licenses, bans and sources
@@ -414,7 +414,7 @@ jobs:
           key: fuzz-build-${{ needs.plan.outputs.nightly }}-${{ matrix.dir }}-${{ hashFiles('rust-policy.toml') }}
           save-if: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
       - name: Install cargo-fuzz
-        uses: taiki-e/install-action@86f7a0ffb25f40114606501a311ebcfaf882ea32 # v2.88.0
+        uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
         with:
           tool: cargo-fuzz@0.13.2
       - name: Restore fuzz corpus (read-only)

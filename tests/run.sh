@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs every self-test of rust-policy. Needs Python 3.11+, PyYAML, actionlint, shellcheck, cargo
-# metadata and, for test_check_sh.py, Rust 1.97.0 with Clippy/rustfmt, cargo-deny 0.20.2 and network
+# metadata and, for test_check_sh.py, Rust 1.100.1 with Clippy/rustfmt, cargo-deny 0.20.2 and network
 # access to refresh RustSec advisories. Compiler checks in test_install.py also use cargo.
 set -euo pipefail
 cd "$(dirname "$0")/.."

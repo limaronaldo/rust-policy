@@ -67,7 +67,7 @@ class Conformance(unittest.TestCase):
 
     # P00
     def test_p00_bad_profile(self):
-        self.assertFinding(lambda r: edit(r, "rust-policy.toml", lambda t: t.replace('stable = "1.97.0"', 'stable = "1.97"')), "P00")
+        self.assertFinding(lambda r: edit(r, "rust-policy.toml", lambda t: t.replace('stable = "1.100.1"', 'stable = "1.100"')), "P00")
         self.assertFinding(lambda r: edit(r, "rust-policy.toml", lambda t: t.replace("unsafe_allowed", "unsafe_alowed")), "P00")
 
     # P01
@@ -99,8 +99,8 @@ class Conformance(unittest.TestCase):
 
     def test_p02_stable_toolchain_never_goes_down(self):
         def lower(r):
-            edit(r, "rust-policy.toml", lambda t: t.replace('stable = "1.97.0"', 'stable = "1.96.0"'))
-            edit(r, "rust-toolchain.toml", lambda t: t.replace("1.97.0", "1.96.0"))
+            edit(r, "rust-policy.toml", lambda t: t.replace('stable = "1.100.1"', 'stable = "1.99.0"'))
+            edit(r, "rust-toolchain.toml", lambda t: t.replace("1.100.1", "1.99.0"))
         out = self.assertFinding(lower, "P02", "--base", "HEAD^1")
         self.assertIn("toolchain.stable goes down", out)
 
@@ -131,7 +131,7 @@ class Conformance(unittest.TestCase):
 
     # P06
     def test_p06_toolchain_consistency(self):
-        self.assertFinding(lambda r: edit(r, "rust-toolchain.toml", lambda t: t.replace("1.97.0", "1.96.0")), "P06")
+        self.assertFinding(lambda r: edit(r, "rust-toolchain.toml", lambda t: t.replace("1.100.1", "1.99.0")), "P06")
         self.assertFinding(lambda r: edit(r, "rust-policy.toml", lambda t: t.replace('msrv = "1.85"', 'msrv = "1.86"')), "P06")
         self.assertFinding(lambda r: edit(r, "crates/app/Cargo.toml", lambda t: t.replace("rust-version.workspace = true\n", "")), "P06")
         self.assertFinding(lambda r: edit(r, "crates/core/clippy.toml", lambda t: "too-many-arguments-threshold = 100\n"), "P06")
@@ -389,7 +389,7 @@ class Plan(unittest.TestCase):
     def test_plan_outputs(self):
         rc, out, err = self.plan(lambda r: None)
         self.assertEqual(rc, 0, err)
-        self.assertEqual(out["toolchain"], "1.97.0")
+        self.assertEqual(out["toolchain"], "1.100.1")
         self.assertEqual(out["run_miri"], "true")
         self.assertEqual(out["miri_args"], "-p sample-ffi")
         self.assertEqual([m["id"] for m in json.loads(out["matrix"])], ["default", "all"])
@@ -410,13 +410,15 @@ class Plan(unittest.TestCase):
 
     def test_rejects_injection_and_bad_values(self):
         cases = {
-            "shell text in the toolchain": ('stable = "1.97.0"', 'stable = "1.97.0; curl x"'),
-            "dash option as toolchain": ('stable = "1.97.0"', 'stable = "--force"'),
+            "shell text in the toolchain": ('stable = "1.100.1"', 'stable = "1.100.1; curl x"'),
+            "dash option as toolchain": ('stable = "1.100.1"', 'stable = "--force"'),
+            "leading zero in toolchain": ('stable = "1.100.1"', 'stable = "1.0100.1"'),
             "cargo --config smuggled in args": ('args = "--all-features"', 'args = "--config build.rustflags=[]"'),
             "features with a space": ('args = "--all-features"', 'args = "--features serde"'),
             "self-hosted runner": ('args = "--all-features"', 'args = "--all-features"\nos = "self-hosted"'),
-            "msrv above stable": ('msrv = "1.85"', 'msrv = "1.99"'),
+            "msrv above stable": ('msrv = "1.85"', 'msrv = "1.101"'),
             "nightly malformed": ('nightly = "nightly-2026-10-15"', 'nightly = "nightly"'),
+            "miri nightly before secret-leak fix": ('nightly = "nightly-2026-10-15"', 'nightly = "nightly-2026-09-21"'),
             "path escaping the repo": ('libraries = ["crates/core", "crates/ffi"]', 'libraries = ["../other"]'),
             "missing schema": ("schema = 1", ""),
             "repeated feature set id": ('id = "all"', 'id = "default"'),
@@ -1625,6 +1627,101 @@ class SecurityRegressions(unittest.TestCase):
             # Subsequent check with identical diagnostics passes cleanly
             res_ok = policy(r, "ratchet", str(diag_file))
             self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+
+    def test_v150_rust_1100_semver_cargo_lints_miri_floor_and_yaml_guards(self):
+        def assert_clean(mutate):
+            r = consumer()
+            mutate(r)
+            rc, out = self.run_check(r)
+            self.assertEqual(rc, 0, out)
+
+        # 1. Three-digit minor version P02 upgrades pass and downgrades fail (guards against lexicographical compare)
+        r_ver = consumer()
+        edit(r_ver, "rust-policy.toml", lambda t: t.replace('stable = "1.100.1"', 'stable = "1.97.0"'))
+        edit(r_ver, "rust-toolchain.toml", lambda t: t.replace("1.100.1", "1.97.0"))
+        commit(r_ver, "base 1.97.0")
+        for old_v, new_v, expect_ok in (
+            ("1.97.0", "1.100.0", True),
+            ("1.100.0", "1.100.1", True),
+            ("1.100.1", "1.99.0", False),
+            ("1.100.1", "1.100.0", False),
+        ):
+            with self.subTest(transition=f"{old_v}->{new_v}"):
+                edit(r_ver, "rust-policy.toml", lambda t, o=old_v, n=new_v: t.replace(f'stable = "{o}"', f'stable = "{n}"'))
+                edit(r_ver, "rust-toolchain.toml", lambda t, o=old_v, n=new_v: t.replace(o, n))
+                rc, out = self.run_check(r_ver, "--base", "HEAD^1")
+                if expect_ok:
+                    self.assertEqual(rc, 0, out)
+                else:
+                    self.assertEqual(rc, 1, out)
+                    self.assertIn("error: P02", out)
+                    self.assertIn("toolchain.stable goes down", out)
+                    # Restore to 1.100.1 before next transition
+                    edit(r_ver, "rust-policy.toml", lambda t, n=new_v: t.replace(f'stable = "{n}"', 'stable = "1.100.1"'))
+                    edit(r_ver, "rust-toolchain.toml", lambda t, n=new_v: t.replace(n, "1.100.1"))
+                    commit(r_ver, "restore 1.100.1")
+
+        # 2. P00 & P06 with 3-digit minor MSRV (1.100) and strict clippy.toml string check
+        r_msrv = consumer()
+        edit(r_msrv, "rust-policy.toml", lambda t: t.replace('msrv = "1.85"', 'msrv = "1.100"'))
+        edit(r_msrv, "Cargo.toml", lambda t: t.replace('rust-version = "1.85"', 'rust-version = "1.99"'))
+        rc_low, out_low = self.run_check(r_msrv)
+        self.assertEqual(rc_low, 1, out_low)
+        self.assertIn("error: P06", out_low)
+        edit(r_msrv, "Cargo.toml", lambda t: t.replace('rust-version = "1.99"', 'rust-version = "1.100"'))
+        rc_eq, out_eq = self.run_check(r_msrv)
+        self.assertEqual(rc_eq, 0, out_eq)
+        self.assertEqual(policy(r_msrv, "get", "msrv").stdout.strip(), "1.100.0")
+        # Unquoted TOML float msrv in clippy.toml must fail P06 (TOML parses 1.100 as 1.1; 1.85 as float 1.85)
+        self.assertFinding(lambda r: edit(r, "clippy.toml", lambda t: t + "\nmsrv = 1.85\n"), "P06")
+        self.assertFinding(lambda r: edit(r, "clippy.toml", lambda t: t + "\nmsrv = 1.100\n"), "P06")
+
+        # 3. Rust 1.100 [workspace.lints.cargo] enforced by P04 and recognized in lint_enforced_without_ratchet
+        add_cargo_allow = lambda r: edit(r, "Cargo.toml", lambda t: t + '\n[workspace.lints.cargo]\nunused_dependencies = "allow"\n')
+        self.assertFinding(add_cargo_allow, "P04")
+        assert_clean(lambda r: (
+            add_cargo_allow(r),
+            edit(r, "docs/rust-policy/exceptions.toml",
+                 lambda t: t + exc("EXC-0001", "lint-config", "M02", "workspace", "cargo::unused_dependencies")),
+        ))
+        core_manifest = str((r_msrv / "crates/core/Cargo.toml").resolve())
+        self.assertTrue(POLICY.lint_enforced_without_ratchet(
+            "sample-core", "cargo::unused_dependencies",
+            {"workspace": {"lints": {"cargo": {"unused_dependencies": "warn"}}}},
+            {"workspace_members": ["p"], "packages": [{"id": "p", "name": "sample-core", "manifest_path": core_manifest}]},
+            {},
+        ))
+
+        # 4. Cargo 1.100 min-publish-age passes P05; incompatible-publish-age and build.warnings fail P05
+        assert_clean(lambda r: edit(r, ".cargo/config.toml", lambda _: '[registry]\nglobal-min-publish-age = "7 days"\n'))
+        self.assertFinding(lambda r: edit(r, ".cargo/config.toml", lambda _: '[resolver]\nincompatible-publish-age = "allow"\n'), "P05")
+        self.assertFinding(lambda r: edit(r, ".cargo/config.toml", lambda _: '[build]\nwarnings = "allow"\n'), "P05")
+
+        # 5. Miri nightly floor (2026-09-22, PR #5337) enforced in P00
+        self.assertFinding(lambda r: edit(r, "rust-policy.toml", lambda t: t.replace('nightly = "nightly-2026-10-15"', 'nightly = "nightly-2026-09-21"')), "P00")
+        assert_clean(lambda r: edit(r, "rust-policy.toml", lambda t: t.replace('nightly = "nightly-2026-10-15"', 'nightly = "nightly-2026-09-22"')))
+
+        # 6. Nextest profile-level slow-timeout.on-timeout = "pass" fails P05
+        self.assertFinding(
+            lambda r: edit(r, ".config/nextest.toml", lambda _: '[profile.ci]\nslow-timeout = { period = "1s", on-timeout = "pass" }\n'),
+            "P05",
+        )
+
+        # 7. Shadow .config/deny.toml fails P11
+        self.assertFinding(lambda r: edit(r, ".config/deny.toml", lambda _: "[advisories]\nyanked = \"allow\"\n"), "P11")
+
+        # 8. YAML 1.1 unquoted 1.100 / 1.85 Rust versions fail P15; quoted versions pass
+        self.assertFinding(
+            lambda r: edit(r, ".github/workflows/extra.yml", lambda _: "name: x\non: push\njobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: dtolnay/rust-toolchain@master\n        with:\n          toolchain: 1.100\n"),
+            "P15",
+        )
+        self.assertFinding(
+            lambda r: edit(r, ".github/workflows/extra.yml", lambda _: "name: x\non: push\nenv:\n  RUSTUP_TOOLCHAIN: 1.100\njobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n"),
+            "P15",
+        )
+        assert_clean(
+            lambda r: edit(r, ".github/workflows/extra.yml", lambda _: 'name: x\non: push\nenv:\n  RUSTUP_TOOLCHAIN: "1.100.1"\njobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: dtolnay/rust-toolchain@master\n        with:\n          toolchain: "1.100"\n'),
+        )
 
 
 class Tables(unittest.TestCase):

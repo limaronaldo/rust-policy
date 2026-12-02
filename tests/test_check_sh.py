@@ -1,6 +1,6 @@
 """check.sh against real cargo runs: the baseline passes and each defusal attempt fails.
 
-Needs the toolchain recorded in the fixture profile (1.97.0) with clippy and rustfmt, and network or a
+Needs the toolchain recorded in the fixture profile (1.100.1) with clippy and rustfmt, and network or a
 warm cargo cache for the fixture's single dependency (itoa). Slow: each case compiles the fixture.
 """
 import atexit
@@ -91,7 +91,18 @@ class CheckScript(unittest.TestCase):
         self.expect("clippy", lambda r: edit(r, "crates/core/src/lib.rs", lambda t: t + "\npub fn undocumented() {}\n"))
 
     def test_wrong_toolchain_is_refused(self):
-        self.expect("clippy", lambda r: edit(r, "rust-policy.toml", lambda t: t.replace('stable = "1.97.0"', 'stable = "1.98.0"')), needle="rust-policy.toml records 1.98.0")
+        self.expect("clippy", lambda r: edit(r, "rust-policy.toml", lambda t: t.replace('stable = "1.100.1"', 'stable = "1.101.0"')), needle="rust-policy.toml records 1.101.0")
+
+    def test_cargo_1100_manifest_warnings_denied_in_clippy(self):
+        self.expect(
+            "clippy",
+            lambda r: edit(r, "Cargo.toml", lambda t: t + '\n[workspace.lints.cargo]\nnonexistent_cargo_lint = "warn"\n'),
+            needle="unknown lint",
+        )
+        def add_unused(r):
+            edit(r, "crates/core/Cargo.toml", lambda t: t + '\n[dependencies]\nitoa = "1.0"\n')
+            subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=r, check=True, capture_output=True, text=True)
+        self.expect("clippy", add_unused, needle="unused dependency")
 
 
     def test_unsafe_outside_the_allowlist_fails_in_every_target(self):
@@ -193,6 +204,8 @@ class CheckScript(unittest.TestCase):
                  '//! Leaf.\n#![forbid(unsafe_code)]\n/// Leaf API.\npub fn leaf() {}\n')
             edit(repo, "crates/core/Cargo.toml", lambda t: t +
                  '\n[dependencies]\nsample-leaf = { path = "../leaf" }\n')
+            edit(repo, "crates/core/src/lib.rs", lambda t: t.replace(
+                 "#[cfg(test)]", "/// Uses leaf.\npub fn touch_leaf() { sample_leaf::leaf(); }\n\n#[cfg(test)]"))
             # Refresh the lock before --locked checks because this introduces a workspace member.
             subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True,
                            capture_output=True, text=True)
@@ -271,9 +284,11 @@ class CheckScript(unittest.TestCase):
     def test_external_dep_feature_is_scoped_to_declaring_package(self):
         def add_ext(repo):
             edit(repo, "crates/core/vendor/ext/Cargo.toml",
-                 lambda _: '[package]\nname = "ext"\nversion = "0.1.0"\nedition = "2024"\n[features]\nprobe = []\n')
-            edit(repo, "crates/core/vendor/ext/src/lib.rs", lambda _: "")
+                 lambda _: '[package]\nname = "ext"\nversion = "0.1.0"\nedition = "2024"\n[lints]\n[features]\nprobe = []\n')
+            edit(repo, "crates/core/vendor/ext/src/lib.rs", lambda _: "pub fn ping() {}\n")
             edit(repo, "crates/core/Cargo.toml", lambda t: t + '\n[dependencies]\next = { path = "vendor/ext" }\n')
+            edit(repo, "crates/core/src/lib.rs", lambda t: t.replace(
+                 "#[cfg(test)]", "/// Uses ext.\npub fn touch_ext() { ext::ping(); }\n\n#[cfg(test)]"))
             subprocess.run(["cargo", "generate-lockfile", "--offline"], cwd=repo, check=True,
                            capture_output=True, text=True)
 

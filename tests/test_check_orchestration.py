@@ -242,18 +242,25 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
             "CARGO_PROFILE_DEV_DEBUG_ASSERTIONS": "false",
             "CARGO_PROFILE_TEST_OVERFLOW_CHECKS": "false",
             "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS": "false",
+            "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE": "allow",
         }
         self.env.update(bypass)
+        self.env["CARGO_BUILD_WARNINGS"] = "allow"
         self.env["LC_ALL"] = "pt_BR.UTF-8"
         self.env["CARGO_TARGET_DIR"] = "/tmp/keep-cache"
         self.env["CARGO_TERM_COLOR"] = "always"
         result = self.run_check("clippy")
         self.assertEqual(result.returncode, 0, result.stderr)
-        cargo_envs = [e["env"] for e in self.envs if e["exe"] == "cargo"]
-        self.assertTrue(cargo_envs, self.envs)
-        for env in cargo_envs:
+        cargo_recs = [e for e in self.envs if e["exe"] == "cargo"]
+        self.assertTrue(cargo_recs, self.envs)
+        for rec in cargo_recs:
+            env = rec["env"]
             for key in bypass:
                 self.assertNotIn(key, env)
+            if rec["args"][:1] == ["clippy"]:
+                self.assertEqual(env.get("CARGO_BUILD_WARNINGS"), "deny")
+            else:
+                self.assertNotIn("CARGO_BUILD_WARNINGS", env)
             self.assertEqual(env.get("LC_ALL"), "C")
             self.assertEqual(env.get("CARGO_TERM_COLOR"), "never")
             self.assertEqual(env.get("CARGO_TARGET_DIR"), "/tmp/keep-cache")
@@ -542,6 +549,29 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
         self.env["RP_TEST_FUZZ_MISSING"] = "1"
         self.assertNotEqual(self.run_check("fuzz", "--", "fuzz", "fuzz_codec").returncode, 0)
         self.env.pop("RP_TEST_FUZZ_MISSING")
+
+    def test_v150_three_digit_msrv_and_explicit_deny_config(self):
+        self.plan["toolchain"] = "1.100.1"
+        self.plan["msrv"] = "1.100"
+        self.env["FAKE_RELEASE"] = "1.100.0"
+        res_ok = self.run_check("msrv")
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertIn(["rustc", "+1.100.0", "-vV"], self.calls)
+        self.assertTrue(any(c[:3] == ["cargo", "+1.100.0", "check"] for c in self.calls))
+
+        for bad_rel in ("1.100.1", "1.100.10"):
+            self.env["FAKE_RELEASE"] = bad_rel
+            res_bad = self.run_check("msrv")
+            self.assertNotEqual(res_bad.returncode, 0, bad_rel)
+            self.assertFalse(any(c[0] == "cargo" for c in self.calls))
+        self.env.pop("FAKE_RELEASE")
+
+        (self.tmp / "deny.toml").write_text('[advisories]\nyanked = "deny"\n')
+        res_deny = self.run_check("deny")
+        self.assertEqual(res_deny.returncode, 0, res_deny.stderr)
+        deny_cmd = next(c for c in self.calls if c[:2] == ["cargo", "deny"])
+        self.assertIn("--config", deny_cmd)
+        self.assertTrue(deny_cmd[-1].endswith("/deny.toml"), deny_cmd)
 
 
 if __name__ == "__main__":

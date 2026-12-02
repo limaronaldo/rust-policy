@@ -41,9 +41,13 @@ OWNERS_BLOCK = re.compile(r"^# BEGIN rust-policy.*?^# END rust-policy[^\n]*\n?",
 OS_ALLOWED = ("ubuntu-24.04", "ubuntu-24.04-arm")
 FEATURE_TOKEN = re.compile(r"--no-default-features|--all-features|--features=[A-Za-z0-9_+./:,-]+")
 RUSTFLAG_TOKEN = re.compile(r"--cfg=[A-Za-z_][A-Za-z0-9_]*|-Ctarget-cpu=[A-Za-z0-9_.-]+|-Ctarget-feature=[+-][A-Za-z0-9_.+,-]+")
-VERSION3 = re.compile(r"\d+\.\d+\.\d+")
-VERSION2 = re.compile(r"\d+\.\d+(\.\d+)?")
-NIGHTLY = re.compile(r"nightly-\d{4}-\d{2}-\d{2}")
+VERSION3 = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", re.ASCII)
+VERSION2 = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))?", re.ASCII)
+NIGHTLY = re.compile(r"nightly-\d{4}-\d{2}-\d{2}", re.ASCII)
+MIRI_MIN_NIGHTLY = "nightly-2026-09-22"  # Miri PR #5337 stopped persisting arbitrary env vars into target/ caches
+YAML_FLOAT_RUST_VERSION = re.compile(
+    r"(?i)^[ \t]*(?:-[ \t]+)?(?:toolchain|rust|rust-version|msrv|RUSTUP_TOOLCHAIN|MSRV)[ \t]*:[ \t]*1\.\d+[ \t]*$"
+)
 REL_PATH = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
 OWNER = re.compile(r"@[\w.-]+(/[\w.-]+)?")
 EXC_ID = re.compile(r"EXC-\d{4}")
@@ -243,7 +247,7 @@ def validate_profile(p):
     tc = table_of("toolchain")
     need(set(tc) <= {"stable", "msrv", "edition", "nightly"}, f"unknown toolchain keys: {sorted(tc)}")
     stable, msrv, edition = tc.get("stable"), tc.get("msrv"), tc.get("edition")
-    need(isinstance(stable, str) and VERSION3.fullmatch(stable), "toolchain.stable must be an exact version such as 1.97.0")
+    need(isinstance(stable, str) and VERSION3.fullmatch(stable), "toolchain.stable must be an exact version such as 1.100.1")
     need(isinstance(msrv, str) and VERSION2.fullmatch(msrv), "toolchain.msrv must be a version such as 1.85")
     need(edition in ("2021", "2024"), "toolchain.edition must be \"2021\" or \"2024\"")
     if isinstance(stable, str) and VERSION3.fullmatch(stable) and isinstance(msrv, str) and VERSION2.fullmatch(msrv):
@@ -352,6 +356,10 @@ def validate_profile(p):
     if run_miri or run_fuzz:
         need(isinstance(nightly, str) and NIGHTLY.fullmatch(nightly),
              "toolchain.nightly (nightly-YYYY-MM-DD) is required when Miri or fuzz runs")
+        if run_miri and isinstance(nightly, str) and NIGHTLY.fullmatch(nightly):
+            need(nightly >= MIRI_MIN_NIGHTLY,
+                 f"toolchain.nightly ({nightly}) must be {MIRI_MIN_NIGHTLY} or newer for Miri "
+                 "(Miri PR #5337 fixed secret-leaking env persistence in cached target/ directories)")
     elif nightly:
         need(isinstance(nightly, str) and NIGHTLY.fullmatch(nightly), "toolchain.nightly must look like nightly-YYYY-MM-DD")
     sets = p.get("feature_sets")
@@ -884,6 +892,8 @@ def lint_enforced_without_ratchet(pkg_name, lint, root_manifest, meta, entries):
         tool, name = "clippy", lint.split("::", 1)[1]
     elif lint.startswith("rustdoc::"):
         tool, name = "rustdoc", lint.split("::", 1)[1]
+    elif lint.startswith("cargo::"):
+        tool, name = "cargo", lint.split("::", 1)[1]
     else:
         tool, name = "rust", lint
     for _, p in members(meta).items():
@@ -1297,6 +1307,12 @@ def check_cargo_config(r, entries, ws_dir="."):
                 if not any(e["valid"] and e.get("kind") == "cargo-config" and e.get("scope") == scope for e in entries.values()):
                     r.fail("P05", f"{nf}: [profile.{pname}] retries > 0 hides flaky tests; "
                                   f"remove it or register a cargo-config exception with scope = \"{scope}\"")
+            pst = ptbl.get("slow-timeout")
+            if isinstance(pst, dict) and pst.get("on-timeout") == "pass":
+                scope = f"nextest.profile.{pname}.slow-timeout.on-timeout"
+                if not any(e["valid"] and e.get("kind") == "cargo-config" and e.get("scope") == scope for e in entries.values()):
+                    r.fail("P05", f"{nf}: [profile.{pname}] slow-timeout.on-timeout = \"pass\" turns timeouts into passes; "
+                                  f"remove it or register a cargo-config exception with scope = \"{scope}\"")
             overrides = ptbl.get("overrides")
             if isinstance(overrides, list):
                 for ov in overrides:
@@ -1394,11 +1410,11 @@ def check_toolchain(r, plan, meta, msrv_adopted=True, ws_dir="."):
         if ccfg is None:
             continue
         if "msrv" in ccfg:
-            c_msrv = str(ccfg["msrv"])
-            if VERSION2.fullmatch(c_msrv) and norm_version(c_msrv) == norm_version(plan["msrv"]):
+            c_msrv = ccfg["msrv"]
+            if isinstance(c_msrv, str) and VERSION2.fullmatch(c_msrv) and norm_version(c_msrv) == norm_version(plan["msrv"]):
                 r.warn("P06", f"{name}: `msrv` duplicates Cargo.toml rust-version ({plan['msrv']}); remove it so rust-version stays the single source of truth")
             else:
-                r.fail("P06", f"{name}: `msrv` ({ccfg['msrv']!r}) diverges from toolchain.msrv ({plan['msrv']}); remove it from {name}")
+                r.fail("P06", f"{name}: `msrv` ({c_msrv!r}) diverges from toolchain.msrv ({plan['msrv']}); remove it from {name}")
         for key in ("disallowed-methods", "disallowed-types", "disallowed-macros"):
             if key not in ccfg:
                 continue
@@ -1881,6 +1897,10 @@ def check_references(r, entries):
 
 
 def check_deny(r, entries, ws_dir="."):
+    shadow_candidates = [".config/deny.toml"] + ([ws_path(".config/deny.toml", ws_dir)] if ws_dir != "." else [])
+    for shadow in dict.fromkeys(shadow_candidates):
+        if (ROOT / shadow).is_file():
+            r.fail("P11", f"{shadow}: shadow cargo-deny config is forbidden; keep all deny rules in deny.toml")
     ws_deny = ws_path("deny.toml", ws_dir)
     deny_file = ws_deny if (ROOT / ws_deny).is_file() else "deny.toml"
     try:
@@ -2197,6 +2217,10 @@ def check_workflows(r, entries):
                 r.fail("P15", f"{f}: {form} cannot be audited statically; write plain trigger names or register a workflow exception")
         if f != CALLER and re.search(r"/\.github/workflows/rust-ci\.ya?ml@", text):
             r.fail("P15", f"{f}: only {CALLER} may call rust-ci.yml")
+        for lineno, line in enumerate(text.splitlines(), 1):
+            if YAML_FLOAT_RUST_VERSION.match(line):
+                r.fail("P15", f"{f}:{lineno}: unquoted two-part Rust version ({line.strip()!r}); "
+                              "quote it as a string so YAML 1.1 does not truncate versions like 1.100 to float 1.1")
     text = read(CALLER)
     try:
         lock = load_toml(LOCK) or {}

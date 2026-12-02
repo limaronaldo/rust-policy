@@ -463,6 +463,19 @@ class Install(unittest.TestCase):
         )
         self.assertNotEqual(bad_sym.returncode, 0)
 
+    def test_v150_three_digit_minor_stable_and_msrv_validation(self):
+        res_bad = self.install("--stable", "1.99.0", "--msrv", "1.100")
+        self.assertNotEqual(res_bad.returncode, 0, res_bad.stdout + res_bad.stderr)
+        self.assertFalse((self.repo / "rust-policy.toml").exists())
+
+        res_ok = self.install("--stable", "1.100.1", "--msrv", "1.100")
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        prof = tomllib.loads((self.repo / "rust-policy.toml").read_text())
+        self.assertEqual(prof["toolchain"]["stable"], "1.100.1")
+        self.assertEqual(prof["toolchain"]["msrv"], "1.100")
+        tc = tomllib.loads((self.repo / "rust-toolchain.toml").read_text())
+        self.assertEqual(tc["toolchain"]["channel"], "1.100.1")
+
 
 if __name__ == "__main__":
     unittest.main()

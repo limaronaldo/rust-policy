@@ -45,7 +45,8 @@ esac
 # under test cannot cap or lower lints through Cargo configuration (conformance P05 also refuses it).
 # The only extra flags are the audited ones in rust-policy.toml [build] rustflags.
 unset -v CARGO_ENCODED_RUSTFLAGS CARGO_ENCODED_RUSTDOCFLAGS \
-  CARGO_BUILD_RUSTFLAGS CARGO_BUILD_RUSTDOCFLAGS \
+  CARGO_BUILD_RUSTFLAGS CARGO_BUILD_RUSTDOCFLAGS CARGO_BUILD_WARNINGS \
+  CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE \
   RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTC_BOOTSTRAP \
   CARGO_BUILD_RUSTC CARGO_BUILD_RUSTDOC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER
 while IFS= read -r _rp_var; do
@@ -218,7 +219,7 @@ run_clippy() {
       *" -p $pkg "*) ;;
       *) lints+=(-F unsafe_code) ;;
     esac
-    cargo clippy -p "$pkg" --all-targets --no-deps --locked ${qualified_extra[@]+"${qualified_extra[@]}"} \
+    CARGO_BUILD_WARNINGS=deny cargo clippy -p "$pkg" --all-targets --no-deps --locked ${qualified_extra[@]+"${qualified_extra[@]}"} \
       -- ${lints[@]+"${lints[@]}"} 2>&1 | tee -a "$log" || status=$?
   done
   # Cargo [lints] can emit E0602 without failing -D warnings.
@@ -237,7 +238,7 @@ run_test() {
   log="$(mktemp)" || return 1
   if [ "$runner" = "nextest" ]; then
     if ! cargo nextest --version >/dev/null 2>&1; then
-      note "cargo-nextest is not installed (cargo install --locked cargo-nextest)"
+      note "cargo-nextest is not installed (cargo install --locked cargo-nextest@0.9.152)"
       rm -f "$log"
       return 1
     fi
@@ -300,12 +301,22 @@ run_msrv() {
 }
 
 run_deny() {
+  local deny_cfg=""
   if ! command -v cargo-deny >/dev/null; then
     note "cargo-deny is not installed (cargo install --locked cargo-deny@0.20.2)"
     return 1
   fi
+  if [ -f "$ROOT/$WS_DIR/deny.toml" ]; then
+    deny_cfg="$ROOT/$WS_DIR/deny.toml"
+  elif [ -f "$ROOT/deny.toml" ]; then
+    deny_cfg="$ROOT/deny.toml"
+  fi
   # --workspace: every member is a graph root; --all-features: optional dependencies count too.
-  cargo deny --workspace --all-features --locked check
+  if [ -n "$deny_cfg" ]; then
+    cargo deny --workspace --all-features --locked check --config "$deny_cfg"
+  else
+    cargo deny --workspace --all-features --locked check
+  fi
 }
 
 run_miri() {

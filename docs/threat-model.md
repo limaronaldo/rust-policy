@@ -35,8 +35,8 @@ marked (r2) were found by the council's adversarial review of the first candidat
 | `deny.toml` ignore without a reason, `yanked` lowered, graph narrowed | P11 | tested |
 | A dependency only some members or features use (r2) | `cargo deny --workspace --all-features` | tested (runs) |
 | Re-own the policy surface in CODEOWNERS (r2) | P16: block last, every pattern owned by exactly `policy.owners`; the CODEOWNERS file is itself owned | tested |
-| Point the caller at another repository's workflow (r2) | P15 pins `mbras/rust-policy`; org Actions allowlist; owner review of `.github/` | tested (P15) |
-| Pin the caller to an unreleased commit of `mbras/rust-policy` | owners verify the SHA is a release tag; agents have no write access there | review |
+| Point the caller at another repository's workflow (r2) | P15 pins `limaronaldo/rust-policy`; org Actions allowlist; owner review of `.github/` | tested (P15) |
+| Pin the caller to an unreleased commit of `limaronaldo/rust-policy` | owners verify the SHA is a release tag; agents have no write access there | review |
 | Rewrite the caller, or add a workflow that reports a fake `rust-policy / gate` | code owner review of `.github/`; agent tokens without the Workflows permission | review |
 | Post a commit status named `rust-policy / gate` | the ruleset binds the check to the GitHub Actions app | prove_gates.sh |
 | Push to the default branch, approve, merge, edit rulesets | agent identity permissions, empty bypass list, `--reviewers` catch-all | prove_gates.sh |

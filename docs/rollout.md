@@ -6,7 +6,7 @@
 2. Create the team `rust-policy-owners` with at least two people. An author cannot approve their own
    pull request, so one owner cannot unblock their own policy changes. Give the team Write access to
    every consuming repository (CODEOWNERS ignores owners without write access).
-3. Create `mbras/rust-policy` from this kit, run `tests/run.sh`, tag `v1.2.0`.
+3. Create `limaronaldo/rust-policy` from this kit, run `tests/run.sh`, tag `v1.5.0`.
 4. Apply the settings in `org-settings.md`, above all the agent identities.
 
 ## Pilot (two weeks, one repository plus a canary)
@@ -95,5 +95,5 @@ substitution that `apply-ruleset.sh` does).
 ## Later extensions
 
 Merge queue (the caller already handles `merge_group`), `cargo semver-checks` for published libraries,
-`cargo hack --feature-powerset`, macOS and Windows legs, nextest, and the Enterprise-only organization
+`cargo hack --feature-powerset`, macOS and Windows legs, and the Enterprise-only organization
 "Require workflows to pass" rule described in `org-settings.md`.
