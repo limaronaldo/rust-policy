@@ -135,7 +135,7 @@ def kit_sha():
         return None   # an enclosing project's unrelated HEAD is not this release's provenance
     out = subprocess.run(["git", "rev-parse", "HEAD"], cwd=kit.KIT, capture_output=True, text=True)
     dirty = subprocess.run(["git", "status", "--porcelain"], cwd=kit.KIT, capture_output=True, text=True)
-    if out.returncode == 0 and not dirty.stdout.strip():
+    if out.returncode == 0 and dirty.returncode == 0 and not dirty.stdout.strip():
         return out.stdout.strip()
     return None
 
@@ -220,11 +220,16 @@ def ws_rel(rel, ws_dir="."):
 
 def render_profile(root, args, meta, ws_dir="."):
     manifest = tomllib.loads((root / ws_rel("Cargo.toml", ws_dir)).read_text(encoding="utf-8"))
-    pkg = (manifest.get("workspace") or {}).get("package") or manifest.get("package") or {}
-    msrv = args.msrv or pkg.get("rust-version")
-    edition = args.edition or pkg.get("edition")
+    ws_pkg = (manifest.get("workspace") or {}).get("package") or {}
+    pkg = manifest.get("package") or {}
+    msrv = args.msrv or ws_pkg.get("rust-version") or pkg.get("rust-version")
+    edition = args.edition or ws_pkg.get("edition") or pkg.get("edition")
     if not isinstance(msrv, str) or not isinstance(edition, str):
         sys.exit("cannot read rust-version and edition from Cargo.toml; pass --msrv and --edition")
+    if not policy.VERSION2.fullmatch(msrv):
+        sys.exit(f"invalid rust-version / --msrv: {msrv!r} (expected e.g. 1.85)")
+    if edition not in ("2021", "2024"):
+        sys.exit(f"invalid edition: {edition!r} (expected 2021 or 2024)")
     libs, unsafe = detect(root, meta)
     if args.libraries is not None:
         libs = csv_values(args.libraries, "--libraries")
@@ -373,7 +378,8 @@ def source_edits(repo, meta, profile_text, edit, ws_dir="."):
             for lint, attr in wants:
                 text = repo.read(src)
                 code, bare = policy.lex(text)
-                if policy.has_crate_lint(code, bare, {"forbid", "deny", "warn"}, lint):
+                req_levels = {"forbid"} if lint == "unsafe_code" else {"forbid", "deny", "warn"}
+                if policy.has_crate_lint(code, bare, req_levels, lint):
                     continue
                 if edit:
                     repo.write(src, insert_inner_attr(text, attr), f"add {attr}")
@@ -436,7 +442,10 @@ def main():
         existing_ws = existing.get("workspace", {})
         if not isinstance(existing_ws, dict):
             sys.exit("invalid rust-policy.toml: workspace must be a table")
-        ws_dir = str(existing_ws.get("dir", ".")).rstrip("/") or "."
+        raw_ws_dir = existing_ws.get("dir", ".")
+        if not isinstance(raw_ws_dir, str) or raw_ws_dir.strip() == "" or raw_ws_dir.startswith("/"):
+            sys.exit(f"invalid rust-policy.toml: workspace.dir is invalid: {raw_ws_dir!r}")
+        ws_dir = "." if raw_ws_dir == "." else raw_ws_dir.rstrip("/")
         if args.workspace_dir is not None and args.workspace_dir.rstrip("/") != ws_dir:
             log(f"note: ignoring --workspace-dir {args.workspace_dir!r}; existing rust-policy.toml sets workspace.dir = {ws_dir!r}")
     if ws_dir != "." and (not policy.REL_PATH.fullmatch(ws_dir) or "." in ws_dir.split("/") or ".." in ws_dir.split("/")):

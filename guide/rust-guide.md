@@ -80,7 +80,7 @@ Each MUST below has a stable id, names where it applies, what checks it and how 
 | ID | Rule | Scope | How it is checked | Exception |
 | --- | --- | --- | --- | --- |
 | M01 | Formatting checked in CI | All crates | `cargo fmt --all -- --check` on the recorded rustfmt version | `#[rustfmt::skip]` with a reason |
-| M02 | Clippy clean in every supported configuration | All crates | `cargo clippy --workspace --all-targets --locked -- -D warnings`, one job per supported feature and target set | Narrow `#[expect]` or reasoned `#[allow]` |
+| M02 | Clippy clean in every supported configuration | All crates | `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked -- -D warnings`, one job per supported feature and target set | Narrow `#[expect]` or reasoned `#[allow]` |
 | M03 | Local suppressions explained | All crates | `clippy::allow_attributes_without_reason`, which flags `#[allow]` and `#[expect]` without a reason (verified on Clippy 0.1.97 and 0.1.100; check `#[expect]` in review on older lint toolchains) | None |
 | M04 | Toolchain, MSRV and feature matrix defined | Workspace | `rust-version` in each manifest plus an MSRV CI job; Clippy `incompatible_msrv` as an aid | None |
 | M05 | Lint names valid for the lint toolchain | Workspace | Unknown names in source attributes fail under `-D warnings`; unknown names in Cargo `[lints]` tables only print warning E0602 and do not fail the build, so CI must fail on that warning explicitly | None |
@@ -91,10 +91,10 @@ Each MUST below has a stable id, names where it applies, what checks it and how 
 | M10 | No panics as routine error propagation | All crates | Review; Clippy `unwrap_used` and `expect_used` where adopted | Tests; documented invariant panics |
 | M11 | `# Errors`, `# Panics`, `# Safety` documented | Public items | Clippy `missing_errors_doc`, `missing_panics_doc`, `missing_safety_doc` as aids, plus review | None for `# Safety` |
 | M12 | `unsafe` justified; performance claims measured | Crates with `unsafe` | Review only, with the benchmark attached | None |
-| M13 | Caller obligations exposed as `unsafe fn` or `unsafe trait` | Crates with `unsafe` | Review only; Miri on executed cases | None: soundness contract |
+| M13 | Caller obligations exposed as `unsafe fn` or `unsafe trait` | Crates with `unsafe` | Review; Miri on executed cases | None: soundness contract |
 | M14 | `// SAFETY:` on unsafe blocks and `unsafe impl` | Crates with `unsafe` | Clippy `undocumented_unsafe_blocks`, plus review of each argument | None |
 | M15 | `unsafe_op_in_unsafe_fn` denied | Crates with `unsafe` | rustc lint at `deny` | None |
-| M16 | Full raw-slice contract | Code building slices from raw pointers | Review only; Miri on executed cases | None: soundness contract |
+| M16 | Full raw-slice contract | Code building slices from raw pointers | Review; Miri on executed cases | None: soundness contract |
 | M17 | Miri on novel unsafe abstractions | Novel `unsafe` abstractions and optimizations | `cargo +nightly miri test` on a pinned nightly | Unsupported cases recorded with an alternative check |
 | M18 | FFI layout, validity, ownership and unwind policy | FFI crates | Review plus integration tests at the boundary | None: soundness contract |
 | M19 | `#[unsafe(no_mangle)]` and `unsafe extern` blocks | Edition 2024 FFI code | The compiler rejects the bare forms | None |
@@ -175,7 +175,7 @@ max_width = 100
 
 ### Clippy and suppressions
 
-- **MUST**, as this guide's CI policy, run `cargo clippy --workspace --all-targets -- -D warnings` on a controlled lint toolchain. Add jobs for the supported feature and target configurations: `--all-targets` covers Cargo targets, not every architecture or feature combination. Use `--all-features` only when that configuration is supported. The command remains usable with the Rust 1.85 baseline; on Rust 1.97+, `CARGO_BUILD_WARNINGS=deny` (or `[build] warnings = "deny"`) also fails CI on Cargo-level manifest lints such as `cargo::unused_dependencies` and `cargo::missing_lints_inheritance` (warn-by-default since Rust 1.100) without modifying rustflags cache keys. [Clippy usage](https://doc.rust-lang.org/clippy/usage.html), [Cargo lints](https://doc.rust-lang.org/cargo/reference/lints.html)
+- **MUST**, as this guide's CI policy, run `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked -- -D warnings` on a controlled lint toolchain (on Rust < 1.97, Cargo ignores `CARGO_BUILD_WARNINGS` and CI must still catch E0602 unknown-lint warnings explicitly). Add jobs for the supported feature and target configurations: `--all-targets` covers Cargo targets, not every architecture or feature combination. Use `--all-features` only when that configuration is supported. On Rust 1.97+, `CARGO_BUILD_WARNINGS=deny` also fails CI on Cargo-level manifest lints such as `cargo::unused_dependencies` and `cargo::missing_lints_inheritance` (warn-by-default since Rust 1.100) without modifying rustflags cache keys. [Clippy usage](https://doc.rust-lang.org/clippy/usage.html), [Cargo lints](https://doc.rust-lang.org/cargo/reference/lints.html)
 - **SHOULD** keep shared lint choices in `Cargo.toml`. Workspace settings use `[workspace.lints]` (`rust`, `clippy`, `rustdoc`, and on Rust 1.100+ `cargo`); each member opts in with `[lints]` followed by `workspace = true`. [Cargo workspace inheritance](https://doc.rust-lang.org/cargo/reference/workspaces.html#the-lints-table)
 - **SHOULD** prefer a narrow `#[expect(lint, reason = "...")]` when the lint reliably fires. An unfulfilled expectation warns, helping identify stale suppressions. Use a reasoned `#[allow]` when configurations, generated code or macro expansions make an expectation unreliable. Do not replace global configuration choices mechanically with expectations. [Diagnostic attributes](https://doc.rust-lang.org/reference/attributes/diagnostics.html#lint-check-attributes)
 - **MUST** explain local suppressions. `clippy::allow_attributes_without_reason` flags `#[allow]` and `#[expect]` attributes that lack a reason on current Clippy (verified on 0.1.97 and 0.1.100); on older lint toolchains, check `#[expect]` reasons in review.
@@ -800,7 +800,7 @@ Use a small required baseline and add tools for concrete risks. Record tool vers
 | Check | Example command | What it establishes |
 | --- | --- | --- |
 | Formatting | `cargo fmt --all -- --check` | Source matches the selected formatter and configuration. |
-| Lints | `cargo clippy --workspace --all-targets --locked -- -D warnings` | The selected Cargo targets have no unsuppressed warnings in that configuration. |
+| Lints | `CARGO_BUILD_WARNINGS=deny cargo clippy --workspace --all-targets --locked -- -D warnings` | The selected Cargo targets have no unsuppressed compiler, Clippy or Cargo manifest warnings in that configuration. |
 | Tests | `cargo test --workspace --locked` | Runs the selected workspace's ordinary tests, including library doctests by default. |
 | Explicit doctest job | `cargo test --workspace --doc --locked` | Needed when the chosen test workflow does not already run documentation tests. |
 | Documentation | `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked` | Builds documentation and fails on rustdoc warnings, including broken intra-doc links. |
@@ -1013,6 +1013,6 @@ Supplementary sources in the original compilation are useful for their own audie
 - The `port_parser` doctest compiled and ran; no tests were ignored.
 - `cargo doc` with rustdoc warnings denied: passed. All four TOML examples parsed.
 
-**Rechecked for 1.5.0 (Rust 1.100.1 / Clippy 0.1.100 on aarch64-apple-darwin):** confirmed `clippy::allow_attributes_without_reason` still flags both `#[allow]` and `#[expect]` without a reason, confirmed unknown lints in `[lints.rust]` (E0602) and `[lints.cargo]` (`cargo::unknown_lints`) still exit 0 without `CARGO_BUILD_WARNINGS=deny` and fail cleanly with `CARGO_BUILD_WARNINGS=deny`, confirmed `cargo::unused_dependencies` warns by default on unused `[dependencies]`, and verified the reference fixture workspace and canary workspace pass `cargo fmt --check`, `CARGO_BUILD_WARNINGS=deny cargo clippy --all-targets --all-features --locked -- -D warnings`, and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked` on `rustc 1.100.1`.
+**Rechecked for 1.5.0 (Rust 1.100.1 / Clippy 0.1.100 on aarch64-apple-darwin):** confirmed `clippy::allow_attributes_without_reason` still flags both `#[allow]` and `#[expect]` without a reason, confirmed unknown lints in `[lints.rust]` (E0602) and `[lints.cargo]` (`cargo::unknown_lints`) still exit 0 without `CARGO_BUILD_WARNINGS=deny` and fail cleanly with `CARGO_BUILD_WARNINGS=deny`, confirmed `cargo::unused_dependencies` and `cargo::missing_lints_inheritance` warn by default on Rust 1.100.1, and verified the reference fixture workspace (including unit tests, doctests and FFI tests via `tests/test_check_sh.py`) and canary workspace pass `cargo fmt --check`, `CARGO_BUILD_WARNINGS=deny cargo clippy --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --locked`, and `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked` on `rustc 1.100.1`. Not covered by the 1.5.0 recheck: Windows/x86_64 native runners and Miri on `nightly-2026-09-22+` (covered in GitHub Actions CI).
 
 Not covered by the 1.2 recheck: a Rust 1.85.0 toolchain itself, Miri (no nightly toolchain was available), other platforms, a foreign-language linker test and the FFI abort path. Projects adopting the guide should run those checks in their own CI.

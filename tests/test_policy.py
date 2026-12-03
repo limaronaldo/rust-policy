@@ -1467,19 +1467,20 @@ class SecurityRegressions(unittest.TestCase):
             '[[bin]]\nname = "fuzz_keep"\npath = "fuzz_targets/fuzz_codec.rs"\n'
         ))
         commit(r_fz, "base with three fuzz targets")
+        base_three = sh("git", "rev-parse", "HEAD", cwd=r_fz).stdout.strip()
         edit(r_fz, "fuzz/Cargo.toml", lambda _: (
             '[package]\nname = "fuzz-pkg"\nversion = "0.0.0"\nedition = "2024"\n\n'
             '[[bin]]\nname = "fuzz_keep"\npath = "fuzz_targets/fuzz_codec.rs"\n'
         ))
         edit(r_fz, "docs/rust-policy/exceptions.toml", lambda t: t + exc("EXC-0101", "manifest", "P17", "fuzz-drop:fuzz:fuzz_a"))
-        rc_part, out_part = self.run_check(r_fz, "--base", "HEAD^1")
+        rc_part, out_part = self.run_check(r_fz, "--base", base_three)
         self.assertEqual(rc_part, 1, out_part)
         self.assertIn("error: P02", out_part)
         self.assertIn("fuzz:fuzz_b", out_part)
         self.assertNotIn("fuzz:fuzz_a", out_part)
 
         edit(r_fz, "docs/rust-policy/exceptions.toml", lambda t: t + exc("EXC-0102", "manifest", "P17", "fuzz-drop:fuzz:fuzz_b"))
-        rc_both, out_both = self.run_check(r_fz, "--base", "HEAD^1")
+        rc_both, out_both = self.run_check(r_fz, "--base", base_three)
         self.assertEqual(rc_both, 0, out_both)
 
         # Restore single fuzz_codec state for subsequent sub-checks
@@ -1722,6 +1723,64 @@ class SecurityRegressions(unittest.TestCase):
         assert_clean(
             lambda r: edit(r, ".github/workflows/extra.yml", lambda _: 'name: x\non: push\nenv:\n  RUSTUP_TOOLCHAIN: "1.100.1"\njobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: dtolnay/rust-toolchain@master\n        with:\n          toolchain: "1.100"\n'),
         )
+
+    def test_v150_hydrogen_audit_security_hardening(self):
+        def assert_clean(mutate):
+            r = consumer()
+            mutate(r)
+            rc, out = self.run_check(r)
+            self.assertEqual(rc, 0, out)
+
+        # 1. H01: schema = true, invalid calendar nightly, workspace.dir = "/" or "" rejected by P00
+        self.assertFinding(lambda r: edit(r, "rust-policy.toml", lambda t: t.replace("schema = 1", "schema = true")), "P00")
+        self.assertFinding(lambda r: edit(r, "rust-policy.toml", lambda t: t.replace('nightly = "nightly-2026-10-15"', 'nightly = "nightly-2026-99-99"')), "P00")
+        self.assertFinding(lambda r: edit(r, "rust-policy.toml", lambda t: t + '\n[workspace]\ndir = "/"\n'), "P00")
+        self.assertFinding(lambda r: edit(r, "rust-policy.toml", lambda t: t + '\n[workspace]\ndir = ""\n'), "P00")
+
+        # 2. H02: stringify!(#![forbid(unsafe_code)]) cannot spoof has_crate_lint
+        code, bare = POLICY.lex('const _: &str = stringify!(#![forbid(unsafe_code)]);\n')
+        self.assertFalse(POLICY.has_crate_lint(code, bare, ("forbid",), "unsafe_code"))
+
+        # 3. H03: deleting [adoption] entirely cannot silently drop checks in P02
+        r_ad = consumer()
+        edit(r_ad, "fuzz/Cargo.toml", lambda _: '[package]\nname = "fuzz-pkg"\nversion = "0.0.0"\nedition = "2024"\n\n[[bin]]\nname = "fuzz_it"\npath = "fuzz_targets/fuzz_it.rs"\n')
+        edit(r_ad, "fuzz/fuzz_targets/fuzz_it.rs", lambda _: "fn main() {}\n")
+        edit(r_ad, "fuzz/Cargo.lock", lambda _: "version = 4\n")
+        edit(r_ad, ".github/CODEOWNERS", lambda t: t + "/fuzz/ @mbras/rust-policy-owners\n")
+        edit(r_ad, "rust-policy.toml", lambda t: t.replace('"miri"]', '"miri", "fuzz"]') + '\n[fuzz]\ndirs = ["fuzz"]\n')
+        commit(r_ad, "base with fuzz in adoption")
+        edit(r_ad, "rust-policy.toml", lambda t: re.sub(r"\[adoption\][^\[]+", "", t))
+        rc_ad, out_ad = self.run_check(r_ad, "--base", "HEAD^1")
+        self.assertEqual(rc_ad, 1, out_ad)
+        self.assertIn("error: P02", out_ad)
+        self.assertIn("adoption.checks only grows", out_ad)
+
+        # 4. H04a: duplicate/shadowed clippy.toml + .clippy.toml and non-string rustfmt edition fail P06
+        self.assertFinding(lambda r: edit(r, ".clippy.toml", lambda _: "# shadow\n"), "P06")
+        self.assertFinding(lambda r: edit(r, "rustfmt.toml", lambda t: t.replace('edition = "2024"', "edition = 2024")), "P06")
+
+        # 5. H04b: sibling #[cfg(test)] mod t {} before pub mod prod { #![allow(...)] } fails P09
+        self.assertFinding(
+            lambda r: edit(r, "crates/core/src/lib.rs", lambda t: t + '\n#[cfg(test)] mod t {}\npub mod prod {\n    #![allow(dead_code, reason = "bypass")]\n}\n'),
+            "P09",
+        )
+
+        # 6. H05 & H16: workflow_triggers flow/anchor/multiline bypasses and YAML matrix float 1.100 fail P15
+        for label, wf in (
+            ("next-line-flow", 'name: x\non:\n  ["pull_request_\\u0074arget"]\njobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n'),
+            ("anchor-escaped", 'name: x\non:\n  - &t "pull_request_\\u0074arget"\njobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n'),
+            ("matrix-float-list", 'name: x\non: push\njobs:\n  b:\n    runs-on: ubuntu-24.04\n    strategy:\n      matrix:\n        rust: [1.85, 1.100]\n    steps:\n      - run: echo ok\n'),
+            ("flow-map-float", 'name: x\non: push\njobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: dtolnay/rust-toolchain@master\n        with: { toolchain: 1.100 }\n'),
+            ("block-list-float", 'name: x\non: push\njobs:\n  b:\n    runs-on: ubuntu-24.04\n    strategy:\n      matrix:\n        rust:\n          - 1.100\n    steps:\n      - run: echo ok\n'),
+        ):
+            with self.subTest(yaml_case=label):
+                self.assertFinding(lambda r, body=wf: edit(r, ".github/workflows/extra.yml", lambda _: body), "P15")
+
+        # Quoted matrix list & apostrophe comment must pass cleanly
+        assert_clean(lambda r: edit(
+            r, ".github/workflows/extra.yml",
+            lambda _: 'name: Don\'t break # not pull_request_target\non: push\njobs:\n  b:\n    runs-on: ubuntu-24.04\n    strategy:\n      matrix:\n        rust: ["1.85", "1.100", "1.100.1"]\n    steps:\n      - run: echo ok\n',
+        ))
 
 
 class Tables(unittest.TestCase):

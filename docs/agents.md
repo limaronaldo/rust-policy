@@ -47,8 +47,9 @@ instructions, so a brief without these items is incomplete.
 
 One line per finding: `rule | MUST or SHOULD | path:line | evidence | consequence | fix`, then the
 commit range reviewed, or base SHA and uncommitted diff, commands run, areas not reviewed and a verdict (`changes-required`,
-`no-findings`, `needs-human-judgment`). Any diff touching `unsafe`, `// SAFETY:`, `# Safety`, or an
-`unsafe_allowed` crate must return at least `needs-human-judgment` (`M34`). An agent verdict never
+`no-findings`, `needs-human-judgment`). Any diff touching `unsafe`, `// SAFETY:`, `# Safety`, an
+`unsafe_allowed` or `crates.critical` crate, or safe code upholding unsafe preconditions must return
+at least `needs-human-judgment` (`M34`). An agent verdict never
 replaces the human approval.
 
 ## Cross-model adversarial review and human-first governance

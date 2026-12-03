@@ -12,6 +12,10 @@ on:
 
 permissions: {}
 
+defaults:
+  run:
+    shell: bash
+
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: "10"
@@ -20,14 +24,14 @@ env:
   POLICY_VERSION: "1.5.0"
   POLICY_REPO: "limaronaldo/rust-policy"
   POLICY_FILE_SUMS: |
-    ff5ad7fdc3acba885861419fde8b4e8244948778f6c9c9bbec38bfcc2ef52bd6  .rust-policy/check.sh
-    6d2c6086487ef2a2905e99ceb8391b9dd04cc044aae3824add947771e19f8881  .rust-policy/policy.py
-    8dced95848092b26011a6f03715c06b2a23de411fc3eef4a3b4db7dff9824a75  docs/rust-policy/guide.md
+    3981da5df1d34066646bdace9d64ccb813ee43ba41ad37cd54176b627d982952  .rust-policy/check.sh
+    9047a028e871def51dbd438366dab0659fe82d158b24e0940e3f48e83b255674  .rust-policy/policy.py
+    6244f50b2b980e584171d72e8036cdf6c39d3366c2c253fa4a0b6919804e56fe  docs/rust-policy/guide.md
     3995cf67c5b9b34c81196fb3bfc3107c48a30a26423766bac7ba05794b2da520  .claude/agents/rust-reviewer.md
     9c2cb660d9b6220967255e54a4aba34e77e5b4fe7f87619162cc4d447a99107c  .codex/agents/rust-reviewer.toml
-    03cb1cdb1cd414e30ff32732adea0e2736286a03f5090e772b6cc65f21cd2f99  docs/rust-policy/AGENTS.rust.md
+    8399a524125d7722545af290a4b9684a920aec52c5ddcc43ee00991ac2796c74  docs/rust-policy/AGENTS.rust.md
   POLICY_BLOCK_SUMS: |
-    03cb1cdb1cd414e30ff32732adea0e2736286a03f5090e772b6cc65f21cd2f99  AGENTS.md
+    8399a524125d7722545af290a4b9684a920aec52c5ddcc43ee00991ac2796c74  AGENTS.md
     4f02ccac9db042cd009b3b96d8470cb5c9fafd8b66f55ac6439777482e42da38  CLAUDE.md
   POLICY_CALLER_SUM: "7127d64cc0a1851fcb4d178b4869885ead30939f676488f3ea8a3ebc14994ab8"
   # END managed sums

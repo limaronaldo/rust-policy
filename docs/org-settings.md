@@ -70,9 +70,11 @@ P16 evaluates the CODEOWNERS file GitHub uses (`.github/`, then the root, then `
 GitHub does: for each file of the policy surface, the last matching line must exist and name only
 owners from `policy.owners`. With `--mode full` the installer appends a managed block that
 satisfies it; with `--mode minimal` the project writes its own lines. The block covers the policy surface: agent instruction
-files at any depth, the profile, toolchain, formatter and Clippy files at any depth, cargo-deny,
-`.cargo/` at any depth, `.github/`, `.claude/`, `.codex/`, `.opencode/`, `.rust-policy/`,
-`docs/rust-policy/`, the CODEOWNERS file itself, `.gitattributes` and every `build.rs`. The block
+files at any depth, the profile, toolchain, formatter and Clippy files at any depth, cargo-deny
+(`/deny.toml`, while shadow `.config/deny.toml` is forbidden by P11), `.cargo/` at any depth,
+`nextest.toml` at any depth, `/<fuzz-dir>/` when `"fuzz"` is adopted, `.github/`, `.claude/`,
+`.codex/`, `.opencode/`, `.rust-policy/`, `docs/rust-policy/`, the CODEOWNERS file itself,
+`.gitattributes` and every `build.rs`. The block
 must stay last because the last matching line wins, and every line must name only owners from
 `rust-policy.toml` `policy.owners`; conformance P16 checks both. With `--reviewers`, a `* @team` line before the block makes a human review every pull request (P16
 warns in reusable mode or when `adoption.visibility = "public"` if no `*` catch-all rule is present). Optionally set `policy.unsafe_owners`

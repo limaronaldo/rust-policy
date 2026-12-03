@@ -46,7 +46,7 @@ esac
 # The only extra flags are the audited ones in rust-policy.toml [build] rustflags.
 unset -v CARGO_ENCODED_RUSTFLAGS CARGO_ENCODED_RUSTDOCFLAGS \
   CARGO_BUILD_RUSTFLAGS CARGO_BUILD_RUSTDOCFLAGS CARGO_BUILD_WARNINGS \
-  CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE \
+  CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE CLIPPY_CONF_DIR RUSTFMT \
   RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTC_BOOTSTRAP \
   CARGO_BUILD_RUSTC CARGO_BUILD_RUSTDOC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER
 while IFS= read -r _rp_var; do
@@ -231,8 +231,19 @@ run_clippy() {
   return "$status"
 }
 
+validate_feature_args() {
+  local arg
+  for arg in ${extra[@]+"${extra[@]}"}; do
+    if [[ ! "$arg" =~ ^(--no-default-features|--all-features|--features=[A-Za-z0-9_+./:,-]+)$ ]]; then
+      note "only feature flags (--no-default-features, --all-features, --features=...) are accepted: $arg"
+      return 1
+    fi
+  done
+}
+
 run_test() {
   assert_toolchain || return 1
+  validate_feature_args || return 1
   local log status=0 runner nx_profile="" nx_args=()
   runner="$(profile test_runner)" || return 1
   log="$(mktemp)" || return 1
@@ -260,7 +271,7 @@ pkgs = [p for p in m.get("packages", []) if p["id"] in members]
 if not pkgs or not any("targets" in p for p in pkgs):
     print("true")
 else:
-    ok = any(set(t.get("kind", [])) & {"lib", "rlib", "proc-macro"} for p in pkgs for t in p.get("targets", []))
+    ok = any(set(t.get("kind", [])) & {"lib", "rlib", "dylib", "proc-macro"} for p in pkgs for t in p.get("targets", []))
     print("true" if ok else "false")
 ')" || has_doc="true"
     fi
@@ -283,10 +294,12 @@ else:
 
 run_doc() {
   assert_toolchain || return 1
+  validate_feature_args || return 1
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked ${extra[@]+"${extra[@]}"}
 }
 
 run_msrv() {
+  validate_feature_args || return 1
   local v pattern verbose
   v="${MSRV:-$(profile msrv)}" || return 1
   # A two-component rust-version names the first patch, not rustup latest patch.

@@ -17,7 +17,8 @@ no-exception lints get exercised. Create a throwaway canary repository with the 
 1. Install: `scripts/install.py --target ../pilot --owners @mbras/rust-policy-owners --reviewers @mbras/engineers --policy-sha "$(git rev-parse HEAD)" --edit-sources`.
    Choose a pilot with a root `Cargo.toml` and `rust-version` in its manifests (the installer lists
    what is missing).
-2. Pick the Miri nightly: a date for which `rustup toolchain install nightly-YYYY-MM-DD --component miri,rust-src`
+2. Pick the Miri nightly: a date of `2026-09-22` or later (`P00` enforces `nightly-2026-09-22` minimum,
+   fixing Miri PR `#5337` secret-leaking cache persistence) for which `rustup toolchain install nightly-YYYY-MM-DD --component miri,rust-src`
    succeeds. Write it in `rust-policy.toml`. Tests Miri cannot run, such as FFI calls into C, get
    `#[cfg_attr(miri, ignore = "foreign call")]` and keep running in the normal test job.
 3. Open the adoption pull request. On its first run, confirm:

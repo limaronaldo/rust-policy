@@ -4,6 +4,7 @@ Needs the toolchain recorded in the fixture profile (1.100.1) with clippy and ru
 warm cargo cache for the fixture's single dependency (itoa). Slow: each case compiles the fixture.
 """
 import atexit
+import datetime
 import os
 import pathlib
 import re
@@ -35,6 +36,7 @@ def check(repo, step, *args, color="always", extra_env=None):
 class CheckScript(unittest.TestCase):
     def expect(self, step, mutate, want_fail=True, needle=None, args=()):
         repo = consumer()
+        self.addCleanup(shutil.rmtree, repo.parent, ignore_errors=True)
         mutate(repo)
         commit(repo)
         rc, out = check(repo, step, *args)
@@ -123,7 +125,9 @@ class CheckScript(unittest.TestCase):
         undocumented = "\npub fn a() {}\n\npub fn b() {}\n"
         edit(repo, "crates/core/src/lib.rs", lambda t: t.replace("#![warn(missing_docs)]\n", "").replace("#[cfg(test)]", undocumented.lstrip() + "\n#[cfg(test)]"))
         edit(repo, "docs/rust-policy/ratchet.toml", lambda t: f'[[ratchet]]\nlint = "missing_docs"\npackage = "sample-core"\nexception = "EXC-0001"\n[ratchet.files]\n"crates/core/src/lib.rs" = {count}\n')
-        edit(repo, "docs/rust-policy/exceptions.toml", lambda t: t + '[[exception]]\nid = "EXC-0001"\nkind = "lint"\nrule = "M06"\nlint = "missing_docs"\nscope = "crates/core"\nreason = "backlog"\napproved_in = "x"\ncreated = 2026-10-31\nexpires = 2027-03-31\n')
+        today = datetime.date.today()
+        expires = today + datetime.timedelta(days=90)
+        edit(repo, "docs/rust-policy/exceptions.toml", lambda t: t + f'[[exception]]\nid = "EXC-0001"\nkind = "lint"\nrule = "M06"\nlint = "missing_docs"\nscope = "crates/core"\nreason = "backlog"\napproved_in = "x"\ncreated = {today.isoformat()}\nexpires = {expires.isoformat()}\n')
 
     def test_ratchet_holds_the_backlog(self):
         self.expect("ratchet", lambda r: self.ratcheted(r, 2), want_fail=False)
@@ -243,6 +247,7 @@ class CheckScript(unittest.TestCase):
 
     def test_standalone_ci_runs_only_adopted_checks(self):
         repo = minimal_consumer()
+        self.addCleanup(shutil.rmtree, repo.parent, ignore_errors=True)
         rc, out = check(repo, "ci", "--base", "HEAD")
         self.assertEqual(rc, 0, out[-3000:])
         self.assertIn("== test (not adopted yet)", out)

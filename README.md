@@ -99,7 +99,9 @@ options; it never commits, and it creates project-owned files only when they are
 
 In both modes `adoption.checks` decides what the gate enforces today, and the list only grows
 (P02). Conformance checks that guard a job wait until that job is adopted: P11 (`deny.toml`) with
-`deny`, P09 and P04 with `clippy`, P17 with `test`, and the `rust-version` part of P06 with `msrv`.
+`deny`, P04 and P09 lint-suppression checks with `clippy`, P09 bare-`#[ignore]` checks with `clippy`
+or `test`, P17 target-level checks with `test` (P17 manifest-graph checks always run), and the
+`rust-version` part of P06 with `msrv`.
 A repository can start with `--checks fmt,clippy,deny` and add the rest one pull request at a time.
 
 A reusable workflow in a private repository is callable only from the same organization. For
@@ -184,8 +186,9 @@ alternative check, for example integration tests against the real system. Clippy
 
 ## Change the policy
 
-1. Edit `tools/`, `guide/` or `templates/`, bump `VERSION` and the version in the BEGIN line of both
-   block templates, and add a `CHANGELOG.md` entry. Major: a stricter MUST or check; minor: additive;
+1. Edit `tools/`, `guide/` or `templates/`, bump `VERSION`, `README.md`, `templates/AGENTS.block.md`
+   and `templates/CLAUDE.block.md` (plus `guide/rules.toml` and `guide/rust-guide.md` when the guide
+   advances), and add a `CHANGELOG.md` entry. Major: a stricter MUST or check; minor: additive;
    patch: fixes.
 2. `python3 scripts/release.py`, then `tests/run.sh`.
 3. Merge, tag `v<VERSION>`, and run `install.py --policy-sha <merge commit>` in each consumer.
@@ -213,7 +216,7 @@ Add an entry to `docs/rust-policy/exceptions.toml` in the pull request that need
 where the deviation lives (`reason = "EXC-0007: ..."`), and get a policy owner's approval. Entries
 expire within 180 days, and each one covers only the lints in its `lint` field and the files under
 its `scope`. MUST rows without an exception path (M03, M04, M05, M07, M08, M12 to M16,
-M18 to M22, M24, M25, M28, M31, M32) are refused.
+M18 to M22, M24, M25, M28, M31, M32, M34) are refused.
 
 ## Verification status
 

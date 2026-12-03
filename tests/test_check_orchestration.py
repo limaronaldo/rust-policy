@@ -243,6 +243,8 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
             "CARGO_PROFILE_TEST_OVERFLOW_CHECKS": "false",
             "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS": "false",
             "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE": "allow",
+            "CLIPPY_CONF_DIR": "/tmp/evil-clippy",
+            "RUSTFMT": "/usr/bin/true",
         }
         self.env.update(bypass)
         self.env["CARGO_BUILD_WARNINGS"] = "allow"
@@ -571,7 +573,14 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
         self.assertEqual(res_deny.returncode, 0, res_deny.stderr)
         deny_cmd = next(c for c in self.calls if c[:2] == ["cargo", "deny"])
         self.assertIn("--config", deny_cmd)
-        self.assertTrue(deny_cmd[-1].endswith("/deny.toml"), deny_cmd)
+        self.assertEqual(os.path.realpath(deny_cmd[-1]), os.path.realpath(self.tmp / "deny.toml"))
+
+        # H06a: non-feature flags like --no-run or -E must be rejected in test, doc, and msrv
+        for step, bad_arg in (("test", "--no-run"), ("test", "-E"), ("doc", "--manifest-path=/etc/Cargo.toml"), ("msrv", "--lib")):
+            with self.subTest(step=step, bad_arg=bad_arg):
+                res_extra = self.run_check(step, "--", bad_arg)
+                self.assertNotEqual(res_extra.returncode, 0, res_extra.stdout + res_extra.stderr)
+                self.assertFalse(any(c[0] == "cargo" for c in self.calls), self.calls)
 
 
 if __name__ == "__main__":
