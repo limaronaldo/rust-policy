@@ -1963,6 +1963,18 @@ class SecurityRegressions(unittest.TestCase):
 
         self.assertEqual(p02(run(n3_base, n3_head), "crates/shared/Cargo.toml"), [])
 
+        # N4: git mv of an excluded example into workspace must not use the excluded manifest as P02 baseline
+        def n4_base(repo):
+            set_ws(repo, ["crates/*"], ["examples/tool"])
+            put(repo, "examples/tool/Cargo.toml", pkg("tool", lint, padding=True))
+
+        def n4_head(repo):
+            (pathlib.Path(repo) / "crates").mkdir(exist_ok=True)
+            git_(repo, "mv", "examples/tool", "crates/tool")
+            put(repo, "crates/tool/Cargo.toml", pkg("tool", "[lints]\nworkspace = true\n", padding=True))
+
+        self.assertEqual(p02(run(n4_base, n4_head), "crates/tool/Cargo.toml"), [])
+
         # P1: git rename of a member manifest keeps the comparison (package renamed, so only rename detection can match)
         def p1_base(repo):
             set_ws(repo, ["crates/*"])

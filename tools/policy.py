@@ -1205,8 +1205,13 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
             else:
                 rk += 1
 
+        base_members_cache = None
+
         def base_member_manifests():
             """Manifest paths that were real workspace members (or the root package) at base."""
+            nonlocal base_members_cache
+            if base_members_cache is not None:
+                return base_members_cache
             raw_ws = git("show", f"{base}:{old_ws_cargo}")
             try:
                 wm = tomllib.loads(raw_ws) if raw_ws else {}
@@ -1217,6 +1222,7 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
                 found.add(old_ws_cargo)
             wsd = wm.get("workspace")
             if not isinstance(wsd, dict):
+                base_members_cache = found
                 return found
             ws_base = old_ws_dir or "."
 
@@ -1242,6 +1248,7 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
                 if d not in literal and any(d == x or d.startswith(x + "/") for x in excl):
                     continue
                 found.add(f)
+            base_members_cache = found
             return found
 
         def load_old_members():
@@ -1272,7 +1279,7 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
                 continue
             old_mm = None
             old_mc = git("show", f"{base}:{mwhere}")
-            if not old_mc and mwhere in renames:
+            if not old_mc and mwhere in renames and renames[mwhere] in base_member_manifests():
                 old_mc = git("show", f"{base}:{renames[mwhere]}")
             if old_mc:
                 try:
