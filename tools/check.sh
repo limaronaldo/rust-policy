@@ -330,7 +330,7 @@ run_msrv() {
 }
 
 run_deny() {
-  local deny_cfg=""
+  local deny_cfg="" deny_help=""
   if ! command -v cargo-deny >/dev/null; then
     note "cargo-deny is not installed (cargo install --locked cargo-deny@0.20.2)"
     return 1
@@ -341,8 +341,14 @@ run_deny() {
     deny_cfg="$ROOT/deny.toml"
   fi
   # --workspace: every member is a graph root; --all-features: optional dependencies count too.
+  # cargo-deny 0.20+ moved --config to a top-level flag before `check`; <=0.19 takes it after `check`.
   if [ -n "$deny_cfg" ]; then
-    cargo deny --workspace --all-features --locked check --config "$deny_cfg"
+    deny_help="$(cargo deny --help 2>/dev/null || true)"
+    if grep -Fq -- '--config' <<<"$deny_help"; then
+      cargo deny --config "$deny_cfg" --workspace --all-features --locked check
+    else
+      cargo deny --workspace --all-features --locked check --config "$deny_cfg"
+    fi
   else
     cargo deny --workspace --all-features --locked check
   fi

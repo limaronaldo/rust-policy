@@ -68,6 +68,9 @@ if exe == "cargo" and "metadata" in args:
             {"id": p, "name": p, "features": {"probe": []} if p == "core" else {},
              "dependencies": [{"name": "core"}] if p == "app" else []}
             for p in ["core", "ffi", "app"]]}))
+if exe == "cargo" and args[:2] == ["deny", "--help"]:
+    if os.environ.get("FAKE_DENY_V20"):
+        print("  -c, --config <CONFIG>")
 if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STATUS", "0")))
 ''')
             path.chmod(0o755)
@@ -571,9 +574,19 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
         (self.tmp / "deny.toml").write_text('[advisories]\nyanked = "deny"\n')
         res_deny = self.run_check("deny")
         self.assertEqual(res_deny.returncode, 0, res_deny.stderr)
-        deny_cmd = next(c for c in self.calls if c[:2] == ["cargo", "deny"])
-        self.assertIn("--config", deny_cmd)
+        deny_cmd = next(c for c in self.calls if c[:2] == ["cargo", "deny"] and "check" in c)
+        self.assertEqual(deny_cmd[-2], "--config")
         self.assertEqual(os.path.realpath(deny_cmd[-1]), os.path.realpath(self.tmp / "deny.toml"))
+
+        # cargo-deny 0.20+ places --config before `check`
+        self.env["FAKE_DENY_V20"] = "1"
+        res_deny_v20 = self.run_check("deny")
+        self.env.pop("FAKE_DENY_V20")
+        self.assertEqual(res_deny_v20.returncode, 0, res_deny_v20.stderr)
+        deny_cmd_v20 = next(c for c in self.calls if c[:2] == ["cargo", "deny"] and "check" in c)
+        self.assertEqual(deny_cmd_v20[:3], ["cargo", "deny", "--config"])
+        self.assertEqual(os.path.realpath(deny_cmd_v20[3]), os.path.realpath(self.tmp / "deny.toml"))
+        self.assertEqual(deny_cmd_v20[-1], "check")
 
         # H06a: non-feature flags like --no-run or -E must be rejected in test, doc, and msrv
         for step, bad_arg in (("test", "--no-run"), ("test", "-E"), ("doc", "--manifest-path=/etc/Cargo.toml"), ("msrv", "--lib")):
