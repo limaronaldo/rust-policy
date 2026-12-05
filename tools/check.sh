@@ -45,7 +45,8 @@ esac
 # under test cannot cap or lower lints through Cargo configuration (conformance P05 also refuses it).
 # The only extra flags are the audited ones in rust-policy.toml [build] rustflags.
 unset -v CARGO_ENCODED_RUSTFLAGS CARGO_ENCODED_RUSTDOCFLAGS \
-  CARGO_BUILD_RUSTFLAGS CARGO_BUILD_RUSTDOCFLAGS \
+  CARGO_BUILD_RUSTFLAGS CARGO_BUILD_RUSTDOCFLAGS CARGO_BUILD_WARNINGS \
+  CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE CLIPPY_CONF_DIR RUSTFMT \
   RUSTC RUSTDOC RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER RUSTC_BOOTSTRAP \
   CARGO_BUILD_RUSTC CARGO_BUILD_RUSTDOC CARGO_BUILD_RUSTC_WRAPPER CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER
 while IFS= read -r _rp_var; do
@@ -75,6 +76,22 @@ fi
 cd "$ROOT/$WS_DIR"
 
 note() { printf 'rust-policy: %s\n' "$*" >&2; }
+
+readonly MIRI_MIN_NIGHTLY="nightly-2026-09-22"   # must equal policy.MIRI_MIN_NIGHTLY (tested)
+
+miri_nightly_ok() {   # $1 = toolchain name; status 0 only if well-formed, real date, >= floor
+  local y m d dim floor
+  [[ "$1" =~ ^nightly-([0123456789]{4})-([0123456789]{2})-([0123456789]{2})$ ]] || return 1
+  y=$((10#${BASH_REMATCH[1]})); m=$((10#${BASH_REMATCH[2]})); d=$((10#${BASH_REMATCH[3]}))
+  case "$m" in
+    1|3|5|7|8|10|12) dim=31 ;; 4|6|9|11) dim=30 ;;
+    2) if (( (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 )); then dim=29; else dim=28; fi ;;
+    *) return 1 ;;
+  esac
+  (( d >= 1 && d <= dim )) || return 1
+  floor="${MIRI_MIN_NIGHTLY#nightly-}"; floor="${floor//-/}"
+  (( y * 10000 + m * 100 + d >= 10#$floor ))
+}
 
 profile() { "${POLICY[@]}" get "$1"; }
 
@@ -218,7 +235,7 @@ run_clippy() {
       *" -p $pkg "*) ;;
       *) lints+=(-F unsafe_code) ;;
     esac
-    cargo clippy -p "$pkg" --all-targets --no-deps --locked ${qualified_extra[@]+"${qualified_extra[@]}"} \
+    CARGO_BUILD_WARNINGS=deny cargo clippy -p "$pkg" --all-targets --no-deps --locked ${qualified_extra[@]+"${qualified_extra[@]}"} \
       -- ${lints[@]+"${lints[@]}"} 2>&1 | tee -a "$log" || status=$?
   done
   # Cargo [lints] can emit E0602 without failing -D warnings.
@@ -230,14 +247,25 @@ run_clippy() {
   return "$status"
 }
 
+validate_feature_args() {
+  local arg
+  for arg in ${extra[@]+"${extra[@]}"}; do
+    if [[ ! "$arg" =~ ^(--no-default-features|--all-features|--features=[A-Za-z0-9_+./:,-]+)$ ]]; then
+      note "only feature flags (--no-default-features, --all-features, --features=...) are accepted: $arg"
+      return 1
+    fi
+  done
+}
+
 run_test() {
   assert_toolchain || return 1
+  validate_feature_args || return 1
   local log status=0 runner nx_profile="" nx_args=()
   runner="$(profile test_runner)" || return 1
   log="$(mktemp)" || return 1
   if [ "$runner" = "nextest" ]; then
     if ! cargo nextest --version >/dev/null 2>&1; then
-      note "cargo-nextest is not installed (cargo install --locked cargo-nextest)"
+      note "cargo-nextest is not installed (cargo install --locked cargo-nextest@0.9.152)"
       rm -f "$log"
       return 1
     fi
@@ -259,7 +287,7 @@ pkgs = [p for p in m.get("packages", []) if p["id"] in members]
 if not pkgs or not any("targets" in p for p in pkgs):
     print("true")
 else:
-    ok = any(set(t.get("kind", [])) & {"lib", "rlib", "proc-macro"} for p in pkgs for t in p.get("targets", []))
+    ok = any(set(t.get("kind", [])) & {"lib", "rlib", "dylib", "proc-macro"} for p in pkgs for t in p.get("targets", []))
     print("true" if ok else "false")
 ')" || has_doc="true"
     fi
@@ -282,10 +310,12 @@ else:
 
 run_doc() {
   assert_toolchain || return 1
+  validate_feature_args || return 1
   RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --locked ${extra[@]+"${extra[@]}"}
 }
 
 run_msrv() {
+  validate_feature_args || return 1
   local v pattern verbose
   v="${MSRV:-$(profile msrv)}" || return 1
   # A two-component rust-version names the first patch, not rustup latest patch.
@@ -300,12 +330,28 @@ run_msrv() {
 }
 
 run_deny() {
+  local deny_cfg="" deny_help=""
   if ! command -v cargo-deny >/dev/null; then
     note "cargo-deny is not installed (cargo install --locked cargo-deny@0.20.2)"
     return 1
   fi
+  if [ -f "$ROOT/$WS_DIR/deny.toml" ]; then
+    deny_cfg="$ROOT/$WS_DIR/deny.toml"
+  elif [ -f "$ROOT/deny.toml" ]; then
+    deny_cfg="$ROOT/deny.toml"
+  fi
   # --workspace: every member is a graph root; --all-features: optional dependencies count too.
-  cargo deny --workspace --all-features --locked check
+  # cargo-deny 0.20+ moved --config to a top-level flag before `check`; <=0.19 takes it after `check`.
+  if [ -n "$deny_cfg" ]; then
+    deny_help="$(cargo deny --help 2>/dev/null || true)"
+    if grep -Fq -- '--config' <<<"$deny_help"; then
+      cargo deny --config "$deny_cfg" --workspace --all-features --locked check
+    else
+      cargo deny --workspace --all-features --locked check --config "$deny_cfg"
+    fi
+  else
+    cargo deny --workspace --all-features --locked check
+  fi
 }
 
 run_miri() {
@@ -316,8 +362,12 @@ run_miri() {
     note "no eligible crate is listed for Miri, so Miri has nothing to run"
     return 0
   fi
-  n="${NIGHTLY:-$(profile nightly)}" || return 1
-  if [ -z "$n" ] || ! verbose="$(rustc "+$n" -vV)" || ! grep -Eq '^release: .*nightly' <<<"$verbose"; then
+  if [ -n "${NIGHTLY:-}" ]; then n="$NIGHTLY"; else n="$(profile nightly)" || return 1; fi
+  if ! miri_nightly_ok "$n"; then
+    note "Miri requires a pinned nightly-YYYY-MM-DD on or after $MIRI_MIN_NIGHTLY (Miri cache secret-leak advisory, https://blog.rust-lang.org/2026/09/21/github-actions-leaking-secrets-when-miri-output-is-cached/); got '${n}'"
+    return 1
+  fi
+  if ! verbose="$(rustc "+$n" -vV)" || ! grep -Eq '^release: .*nightly' <<<"$verbose"; then
     note "the pinned nightly $n is not installed (rustup toolchain install $n --component miri,rust-src)"
     return 1
   fi

@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.5.0 (2026-12-01)
+
+Rust `1.100.1` readiness, Cargo 1.100 lint & supply-chain hardening, Miri cache secret-leak floor, and 3-digit minor-version test coverage. Guide advances from `1.4.0` to `1.5.0`.
+
+- Rust `1.100.1` toolchain & CI tool pins (`scripts/install.py`, `.github/workflows/self-test.yml`, `.github/workflows/rust-ci.yml`, `tools/check.sh`):
+  - Bump default `--stable` toolchain for new profiles and `self-test` CI from `1.97.0` to `1.100.1` (avoiding the `1.100.0` const-`Iterator` inference regression fixed in `1.100.1`).
+  - Bump `taiki-e/install-action` to `v2.90.12` (`43dc658ea8a4fa76c68a84c0acd17c34169b6e2a`) and `cargo-nextest` from `0.9.97` to `0.9.152` (bringing Cargo 1.100 V2 `build-dir` handling and archive hardening; `Swatinem/rust-cache` `v2.9.3` already supports V2 `build-dir`).
+- Cargo 1.100 & security enforcement (`tools/policy.py`, `tools/check.sh`):
+  - Sanitize `CARGO_BUILD_WARNINGS` and `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE` in `check.sh`, and run `run_clippy()` with `CARGO_BUILD_WARNINGS=deny` so Cargo manifest warnings (honored from Cargo 1.97; for example `cargo::unused_dependencies`, `cargo::unknown_lints`) fail CI consistently alongside `-D warnings`.
+  - Recognize the native `cargo::` lint namespace in `lint_enforced_without_ratchet` (`tools/policy.py`), complementing automatic `P02`/`P04` enforcement of `[workspace.lints.cargo]` / `[lints.cargo]`.
+  - Enforce `MIRI_MIN_NIGHTLY = "nightly-2026-09-22"` in `P00` when Miri runs (closing the 2026-09-21 Miri PR `#5337` secret-leaking `target/` cache advisory).
+  - Close a `P05` bypass where `[profile.<name>] slow-timeout.on-timeout = "pass"` in `nextest.toml` was only blocked inside `[[profile.<name>.overrides]]`.
+  - Guard `P15` against unquoted two-part Rust versions (`toolchain: 1.100`, `msrv: 1.100`, `RUSTUP_TOOLCHAIN: 1.100`) in `.github/workflows/*.yml` that YAML 1.1 truncates to float `1.1`.
+  - Guard `P11` against unprotected shadow `.config/deny.toml` files (discovered by `cargo-deny 0.21+`) and pass `--config <deny.toml>` explicitly in `check.sh deny`.
+  - Tighten `VERSION2`/`VERSION3` to ASCII without leading zeros, enforce calendar date validation on `toolchain.nightly`, reject `schema = true` / `workspace.dir = "/"` / symlinked `crates.*` & `fuzz` paths, require `clippy.toml` `msrv` and `rustfmt.toml` `edition`/`style_edition` to be TOML strings, reject duplicate `clippy.toml`/`rustfmt.toml`, close `stringify!(#![forbid(unsafe_code)])` crate-lint spoofing, `[adoption]` deletion bypass in `P02`, sibling `#[cfg(test)]` `P09` spoofing, and `workflow_triggers` flow/anchor/multiline bypasses.
+  - Sanitize `RUSTFMT` and `CLIPPY_CONF_DIR` in `check.sh`, restrict `extra` args in `test`/`doc`/`msrv` to feature flags only, add `defaults.run.shell: bash` to `rust-ci.yml`, include `/docs/rust-policy/AGENTS.rust.md` in `templates/gitattributes.block`, and tighten `install.py` (`unsafe_code` requires `forbid`, per-key manifest fallback, clean `git status` exit check), re-validate the effective Miri nightly (format, calendar date, floor) before every `check.sh miri` invocation, use normalized `crates.*` paths for `--edit-sources`, and resolve `edition`/`rust-version` with Cargo precedence in `install.py`.
+- Guide, templates & docs (`guide/rust-guide.md`, `guide/rules.toml`, `templates/`, `README.md`, `docs/`):
+  - Re-verify M03 and M05 empirically on Rust `1.100.1` / Clippy `0.1.100`, document `[lints.cargo]`, `CARGO_BUILD_WARNINGS=deny`, RFC 3923 `min-publish-age` cooldowns, stabilized `!`, `core::mem::DropGuard`, core `Allocator` API, Rust 1.98–1.99 FFI/layout/formatting additions and `Box::leak` unleaking guidance, and Miri `nightly-2026-09-22+`.
+  - Document `bans.std-replacements` in `templates/deny.toml`, parameterize `templates/rustfmt.toml` edition comment, fix stale `three baseline lints` text in `install.py`, and align `mbras/rust-policy` / `docs/rollout.md` references.
+- **Upgrade notes (`1.4.x -> 1.5.0`):**
+  - Required for every consumer, whatever `toolchain.stable` is pinned:
+    - `check.sh clippy` now always exports `CARGO_BUILD_WARNINGS=deny`. Cargo honors it from Rust 1.97, so on any `toolchain.stable >= 1.97` every Cargo warning the pinned Cargo emits (for example `redundant_homepage`, and `unused_dependencies` where available) fails CI. Fix the warnings, or configure the corresponding `[lints.cargo]` levels explicitly.
+    - If Miri runs (non-empty `crates.unsafe_allowed`/`miri_args`), set `toolchain.nightly` to `nightly-2026-09-22` or later in `rust-policy.toml` **before** running `scripts/install.py`; the installer rejects older pins on existing profiles, and `check.sh miri` rejects an older effective nightly, including one passed through `NIGHTLY`. Then follow the [Rust Security Response Team advisory](https://blog.rust-lang.org/2026/09/21/github-actions-leaking-secrets-when-miri-output-is-cached/): delete GitHub Actions caches that may contain Miri `target/` output and rotate any credentials exposed to those jobs.
+    - Quote Rust version values in workflows (`"1.100"`, `"1.85"`) and remove or protect any shadow `.config/deny.toml`.
+  - Optional: existing profiles keep their recorded `toolchain.stable`; only new profiles default to `1.100.1`. Moving an existing pin to `1.100.1` is a separate change (avoid `1.100.0`, which has the const-`Iterator` inference regression).
+
 ## 1.4.1 (2026-12-01)
 
 Post-council security & correctness hardening closing all 12 findings (`C-01`–`C-12`) from the 4-agent review council (`2× claude-opus-5-5 xhigh` + `2× claude-sonnet-5-5 xhigh`). Guide stays at `1.4.0`.

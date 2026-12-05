@@ -29,6 +29,8 @@ allow-wildcard-paths = true
 #   # { crate = "openssl-sys", reason = "use rustls instead of native OpenSSL" },
 #   # { crate = "native-tls", reason = "use rustls instead of platform native-tls" },
 # ]
+# # Flag crates superseded by std/core (cargo-deny 0.20+):
+# std-replacements = "warn"
 # # Avoid kitchen-sink Tokio features; enable only the features each crate uses.
 # [[bans.features]]
 # crate = "tokio"

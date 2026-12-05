@@ -6,7 +6,7 @@
 2. Create the team `rust-policy-owners` with at least two people. An author cannot approve their own
    pull request, so one owner cannot unblock their own policy changes. Give the team Write access to
    every consuming repository (CODEOWNERS ignores owners without write access).
-3. Create `mbras/rust-policy` from this kit, run `tests/run.sh`, tag `v1.2.0`.
+3. Create `limaronaldo/rust-policy` from this kit, run `tests/run.sh`, tag `v1.5.0`.
 4. Apply the settings in `org-settings.md`, above all the agent identities.
 
 ## Pilot (two weeks, one repository plus a canary)
@@ -17,7 +17,8 @@ no-exception lints get exercised. Create a throwaway canary repository with the 
 1. Install: `scripts/install.py --target ../pilot --owners @mbras/rust-policy-owners --reviewers @mbras/engineers --policy-sha "$(git rev-parse HEAD)" --edit-sources`.
    Choose a pilot with a root `Cargo.toml` and `rust-version` in its manifests (the installer lists
    what is missing).
-2. Pick the Miri nightly: a date for which `rustup toolchain install nightly-YYYY-MM-DD --component miri,rust-src`
+2. Pick the Miri nightly: a date of `2026-09-22` or later (`P00` enforces `nightly-2026-09-22` minimum,
+   fixing Miri PR `#5337` secret-leaking cache persistence) for which `rustup toolchain install nightly-YYYY-MM-DD --component miri,rust-src`
    succeeds. Write it in `rust-policy.toml`. Tests Miri cannot run, such as FFI calls into C, get
    `#[cfg_attr(miri, ignore = "foreign call")]` and keep running in the normal test job.
 3. Open the adoption pull request. On its first run, confirm:
@@ -95,5 +96,5 @@ substitution that `apply-ruleset.sh` does).
 ## Later extensions
 
 Merge queue (the caller already handles `merge_group`), `cargo semver-checks` for published libraries,
-`cargo hack --feature-powerset`, macOS and Windows legs, nextest, and the Enterprise-only organization
+`cargo hack --feature-powerset`, macOS and Windows legs, and the Enterprise-only organization
 "Require workflows to pass" rule described in `org-settings.md`.

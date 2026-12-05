@@ -19,10 +19,10 @@ JOBS = WF["jobs"]
 GATE_CODE = JOBS["gate"]["steps"][0]["run"]
 
 
-def gate(results, run_miri="false", plan_outputs=True, off=(), run_fuzz="false"):
+def gate(results, run_miri="false", plan_outputs=True, off=(), run_fuzz="false", run_ratchet="false"):
     needs = {j: {"result": "success", "outputs": {}} for j in JOBS if j != "gate"}
     if plan_outputs:
-        needs["plan"]["outputs"] = {"run_miri": run_miri, "run_fuzz": run_fuzz, "run_ratchet": "false"} | {f"run_{j}": "false" for j in off}
+        needs["plan"]["outputs"] = {"run_miri": run_miri, "run_fuzz": run_fuzz, "run_ratchet": run_ratchet} | {f"run_{j}": "false" for j in off}
     for j, r in results.items():
         needs[j]["result"] = r
     env = dict(os.environ, NEEDS=json.dumps(needs), GITHUB_STEP_SUMMARY=os.devnull)
@@ -113,8 +113,9 @@ class Workflow(unittest.TestCase):
                     self.assertNotEqual(r.returncode, 0)
 
     def test_toolchain_is_forced_by_environment(self):
-        for name in ("conformance", "fmt", "clippy", "test", "doc", "msrv", "deny", "miri", "fuzz"):
+        for name in ("conformance", "fmt", "clippy", "test", "doc", "msrv", "deny", "ratchet", "miri", "fuzz"):
             self.assertIn("RUSTUP_TOOLCHAIN", JOBS[name]["env"], name)
+        self.assertEqual(WF.get("defaults", {}).get("run", {}).get("shell"), "bash")
 
     def test_caller(self):
         caller = yaml.safe_load(CALLER_TEXT.replace("{default_branch}", "main").replace("{policy_repo}", "o/r")
@@ -204,11 +205,19 @@ class Gate(unittest.TestCase):
             ("clippy failed", {"clippy": "failure", "miri": "skipped", "fuzz": "skipped"}, "false", "false", 1),
             ("test cancelled", {"test": "cancelled", "miri": "skipped", "fuzz": "skipped"}, "false", "false", 1),
             ("conformance failed", {"conformance": "failure", "miri": "skipped", "fuzz": "skipped"}, "false", "false", 1),
-            ("deny failed", {"deny": "failure", "miri": "skipped", "fuzz": "skipped"}, "false", "false", 1),
+            ("deny failed", {"deny": "failure", "miri": "skipped", "fuzz": "skipped"}, "false", "false", "false", 1),
+            ("ratchet planned and succeeded", {"miri": "skipped", "fuzz": "skipped"}, "false", "false", "true", 0),
+            ("ratchet skipped although planned", {"miri": "skipped", "fuzz": "skipped", "ratchet": "skipped"}, "false", "false", "true", 1),
+            ("ratchet failed", {"miri": "skipped", "fuzz": "skipped", "ratchet": "failure"}, "false", "false", "true", 1),
         ]
-        for name, results, run_miri, run_fuzz, want in cases:
+        for row in cases:
+            if len(row) == 5:
+                name, results, run_miri, run_fuzz, want = row
+                run_ratchet = "false"
+            else:
+                name, results, run_miri, run_fuzz, run_ratchet, want = row
             with self.subTest(name):
-                self.assertEqual(gate(results, run_miri, run_fuzz=run_fuzz), want)
+                self.assertEqual(gate(results, run_miri, run_fuzz=run_fuzz, run_ratchet=run_ratchet), want)
 
     def test_planned_off_checks_may_skip(self):
         self.assertEqual(gate({"test": "skipped", "msrv": "skipped", "miri": "skipped", "fuzz": "skipped", "ratchet": "skipped"}, off=("test", "msrv")), 0)

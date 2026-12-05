@@ -5,6 +5,7 @@ import pathlib
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 
 KIT = pathlib.Path(__file__).resolve().parents[1]
@@ -38,7 +39,7 @@ def template():
         shutil.copytree(FIXTURE, repo, ignore=shutil.ignore_patterns("target"))
         sh("git", "init", "-q", "-b", "main", cwd=repo)
         commit(repo, "base")
-        sh("python3", str(KIT / "scripts/install.py"), "--target", str(repo), "--owners", "@mbras/rust-policy-owners",
+        sh(sys.executable, str(KIT / "scripts/install.py"), "--target", str(repo), "--owners", "@mbras/rust-policy-owners",
            "--policy-sha", PIN, "--edit-sources", "--all-features", cwd=KIT)
         commit(repo, "adopt rust-policy")
         _template = repo
@@ -75,7 +76,7 @@ def minimal_consumer():
         (repo / "AGENTS.md").write_text("# Project harness\nRead docs/harness first.\n")
         sh("git", "init", "-q", "-b", "main", cwd=repo)
         commit(repo, "base")
-        sh("python3", str(KIT / "scripts/install.py"), "--target", str(repo), "--owners", "@org/core",
+        sh(sys.executable, str(KIT / "scripts/install.py"), "--target", str(repo), "--owners", "@org/core",
            "--policy-sha", PIN, "--mode", "minimal", "--checks", "fmt,clippy,deny", "--libraries=", cwd=KIT)
         commit(repo, "adopt rust-policy, minimal")
         _minimal = repo
@@ -115,4 +116,4 @@ def policy(repo, *args, ci=False):
     env = {k: v for k, v in os.environ.items() if not k.startswith("POLICY_") and k != "GITHUB_ACTIONS"}
     if ci:
         env.update(workflow_env())
-    return sh("python3", "-I", ".rust-policy/policy.py", *args, cwd=repo, check=False, env=env)
+    return sh(sys.executable, "-I", ".rust-policy/policy.py", *args, cwd=repo, check=False, env=env)

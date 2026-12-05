@@ -17,7 +17,7 @@ before the pilot. Items marked "verify" were taken from documentation and not te
 - If you enable external LLM review bots, keep them on a separate blockable account outside every
   owners/reviewers team, never as a required status check, and treat their comments as non-blocking
   unless a human reviewer explicitly endorses them.
-- Agents get no write access to `mbras/rust-policy`, so they cannot push a weakened workflow commit
+- Agents get no write access to `limaronaldo/rust-policy`, so they cannot push a weakened workflow commit
   for a consumer to pin.
 - Use that agent identity's GitHub App token or personal access token for unattended pull-request
   CI. With `GITHUB_TOKEN`, pull-request `opened`, `synchronize` and `reopened` events create runs
@@ -32,15 +32,15 @@ before the pilot. Items marked "verify" were taken from documentation and not te
 - Require actions to be pinned to a full-length commit SHA (Actions policy, available since
   August 2025; verify on your plan).
 - Allowed actions and reusable workflows: GitHub's, plus `Swatinem/rust-cache`,
-  `taiki-e/install-action` and `mbras/rust-policy/.github/workflows/rust-ci.yml@*`. This blocks a
+  `taiki-e/install-action` and `limaronaldo/rust-policy/.github/workflows/rust-ci.yml@*`. This blocks a
   caller that points at a workflow outside the organization.
 - Agent tokens without the Workflows permission: GitHub refuses pushes that create or change files
   under `.github/workflows/` from such tokens.
 - Fork pull requests from outside collaborators: require approval before workflows run.
-- If `mbras/rust-policy` is private: in its Settings > Actions > General > Access, allow access from
+- If `limaronaldo/rust-policy` is private: in its Settings > Actions > General > Access, allow access from
   repositories in the organization. No extra token is needed, because the workflow verifies the
   consumer's vendored tools instead of checking out this repository.
-- Protect `mbras/rust-policy` itself with a ruleset like the consumers' (pull request, owner review,
+- Protect `limaronaldo/rust-policy` itself with a ruleset like the consumers' (pull request, owner review,
   required `self-test`).
 
 ## Rulesets
@@ -70,9 +70,11 @@ P16 evaluates the CODEOWNERS file GitHub uses (`.github/`, then the root, then `
 GitHub does: for each file of the policy surface, the last matching line must exist and name only
 owners from `policy.owners`. With `--mode full` the installer appends a managed block that
 satisfies it; with `--mode minimal` the project writes its own lines. The block covers the policy surface: agent instruction
-files at any depth, the profile, toolchain, formatter and Clippy files at any depth, cargo-deny,
-`.cargo/` at any depth, `.github/`, `.claude/`, `.codex/`, `.opencode/`, `.rust-policy/`,
-`docs/rust-policy/`, the CODEOWNERS file itself, `.gitattributes` and every `build.rs`. The block
+files at any depth, the profile, toolchain, formatter and Clippy files at any depth, cargo-deny
+(`/deny.toml`, while shadow `.config/deny.toml` is forbidden by P11), `.cargo/` at any depth,
+`nextest.toml` at any depth, `/<fuzz-dir>/` when `"fuzz"` is adopted, `.github/`, `.claude/`,
+`.codex/`, `.opencode/`, `.rust-policy/`, `docs/rust-policy/`, the CODEOWNERS file itself,
+`.gitattributes` and every `build.rs`. The block
 must stay last because the last matching line wins, and every line must name only owners from
 `rust-policy.toml` `policy.owners`; conformance P16 checks both. With `--reviewers`, a `* @team` line before the block makes a human review every pull request (P16
 warns in reusable mode or when `adoption.visibility = "public"` if no `*` catch-all rule is present). Optionally set `policy.unsafe_owners`

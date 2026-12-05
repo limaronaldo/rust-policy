@@ -2,7 +2,7 @@
 
 The central repository that adopts the Rust Super Guide across MBRAS repositories. It owns the guide,
 the reusable CI workflow, the tools every consumer runs, the templates the installer writes, the
-ruleset, and the tests that prove all of it. Version 1.4.1, guide 1.4.0.
+ruleset, and the tests that prove all of it. Version 1.5.0, guide 1.5.0.
 
 ## How it works
 
@@ -40,7 +40,7 @@ library crates, crates allowed to use unsafe) and its deviations in
 | Path | Purpose |
 | --- | --- |
 | `VERSION`, `CHANGELOG.md` | Kit version; consumers record it in `.rust-policy/lock.toml` |
-| `guide/rust-guide.md` | Canonical guide, version 1.4.0, MUST ids M01 to M34 |
+| `guide/rust-guide.md` | Canonical guide, version 1.5.0, MUST ids M01 to M34 |
 | `guide/rules.toml` | Per MUST id: enforced by CI, review or both; whether an exception is allowed |
 | `tools/check.sh` | The command runner for CI, humans and agents |
 | `tools/policy.py` | Profile validation, CI plan, managed-file verification, conformance P00 to P19 |
@@ -66,7 +66,7 @@ destinations or ancestor directories, and the installer validates its planned wr
 ```bash
 git clone git@github.com:limaronaldo/rust-policy.git
 cd rust-policy
-git switch --detach v1.4.1
+git switch --detach v1.5.0
 python3 scripts/install.py --target ../my-repo --owners @mbras/rust-policy-owners \
   --reviewers @mbras/engineers --policy-sha "$(git rev-parse HEAD)" --edit-sources
 cd ../my-repo
@@ -75,7 +75,7 @@ base_sha="$(git rev-parse origin/main)"
 bash .rust-policy/check.sh ci --base "$base_sha"
 git switch -c adopt-rust-policy
 git add -A
-git commit -m "Adopt rust-policy 1.4.1"
+git commit -m "Adopt rust-policy 1.5.0"
 ```
 
 `--reviewers` adds a catch-all CODEOWNERS line, so every pull request needs a human from that team
@@ -99,7 +99,9 @@ options; it never commits, and it creates project-owned files only when they are
 
 In both modes `adoption.checks` decides what the gate enforces today, and the list only grows
 (P02). Conformance checks that guard a job wait until that job is adopted: P11 (`deny.toml`) with
-`deny`, P09 and P04 with `clippy`, P17 with `test`, and the `rust-version` part of P06 with `msrv`.
+`deny`, P04 and P09 lint-suppression checks with `clippy`, P09 bare-`#[ignore]` checks with `clippy`
+or `test`, P17 target-level checks with `test` (P17 manifest-graph checks always run), and the
+`rust-version` part of P06 with `msrv`.
 A repository can start with `--checks fmt,clippy,deny` and add the rest one pull request at a time.
 
 A reusable workflow in a private repository is callable only from the same organization. For
@@ -184,17 +186,18 @@ alternative check, for example integration tests against the real system. Clippy
 
 ## Change the policy
 
-1. Edit `tools/`, `guide/` or `templates/`, bump `VERSION` and the version in the BEGIN line of both
-   block templates, and add a `CHANGELOG.md` entry. Major: a stricter MUST or check; minor: additive;
+1. Edit `tools/`, `guide/` or `templates/`, bump `VERSION`, `README.md`, `templates/AGENTS.block.md`
+   and `templates/CLAUDE.block.md` (plus `guide/rules.toml` and `guide/rust-guide.md` when the guide
+   advances), and add a `CHANGELOG.md` entry. Major: a stricter MUST or check; minor: additive;
    patch: fixes.
 2. `python3 scripts/release.py`, then `tests/run.sh`.
 3. Merge, tag `v<VERSION>`, and run `install.py --policy-sha <merge commit>` in each consumer.
 
 Conformance P02 refuses a lower version in `.rust-policy/lock.toml` than on the base branch, and P15
-refuses a caller that points anywhere but `mbras/rust-policy`. Pointing the caller at an older
+refuses a caller that points anywhere but `limaronaldo/rust-policy`. Pointing the caller at an older
 commit is a change to `.github/`, so a policy owner must approve it: before approving a caller
 change, check that the pinned SHA is a release tag
-(`gh api repos/mbras/rust-policy/git/ref/tags/v<version> --jq .object.sha`).
+(`gh api repos/limaronaldo/rust-policy/git/ref/tags/v<version> --jq .object.sha`).
 
 ## Policy choices beyond the guide
 
@@ -213,12 +216,12 @@ Add an entry to `docs/rust-policy/exceptions.toml` in the pull request that need
 where the deviation lives (`reason = "EXC-0007: ..."`), and get a policy owner's approval. Entries
 expire within 180 days, and each one covers only the lints in its `lint` field and the files under
 its `scope`. MUST rows without an exception path (M03, M04, M05, M07, M08, M12 to M16,
-M18 to M22, M24, M25, M28, M31, M32) are refused.
+M18 to M22, M24, M25, M28, M31, M32, M34) are refused.
 
 ## Verification status
 
 Run `tests/run.sh`, `shellcheck tools/check.sh`, and `actionlint .github/workflows/rust-ci.yml`
-before publishing any release. This `1.4.1` release (guide `1.4.0`) ships self-tests across six
-Python modules (`test_workflow`, `test_policy`, `test_install`, `test_admin_scripts`,
-`test_check_orchestration`, and real-Cargo `test_check_sh`), pinned to `cargo-deny 0.20.2`,
-`cargo-nextest 0.9.97`, and `cargo-fuzz 0.13.2` in the reusable workflow.
+before publishing any release. This `1.5.0` release (guide `1.5.0`, default stable Rust `1.100.1`)
+ships self-tests across six Python modules (`test_workflow`, `test_policy`, `test_install`,
+`test_admin_scripts`, `test_check_orchestration`, and real-Cargo `test_check_sh`), pinned to
+`cargo-deny 0.20.2`, `cargo-nextest 0.9.152`, and `cargo-fuzz 0.13.2` in the reusable workflow.

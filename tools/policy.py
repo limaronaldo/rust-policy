@@ -13,10 +13,12 @@ Commands:
                     --update lowers counts, --init records today's counts for new entries
 """
 import datetime
+import fnmatch
 import hashlib
 import json
 import os
 import pathlib
+import posixpath
 import re
 import subprocess
 import sys
@@ -41,9 +43,10 @@ OWNERS_BLOCK = re.compile(r"^# BEGIN rust-policy.*?^# END rust-policy[^\n]*\n?",
 OS_ALLOWED = ("ubuntu-24.04", "ubuntu-24.04-arm")
 FEATURE_TOKEN = re.compile(r"--no-default-features|--all-features|--features=[A-Za-z0-9_+./:,-]+")
 RUSTFLAG_TOKEN = re.compile(r"--cfg=[A-Za-z_][A-Za-z0-9_]*|-Ctarget-cpu=[A-Za-z0-9_.-]+|-Ctarget-feature=[+-][A-Za-z0-9_.+,-]+")
-VERSION3 = re.compile(r"\d+\.\d+\.\d+")
-VERSION2 = re.compile(r"\d+\.\d+(\.\d+)?")
-NIGHTLY = re.compile(r"nightly-\d{4}-\d{2}-\d{2}")
+VERSION3 = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", re.ASCII)
+VERSION2 = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))?", re.ASCII)
+NIGHTLY = re.compile(r"nightly-\d{4}-\d{2}-\d{2}", re.ASCII)
+MIRI_MIN_NIGHTLY = "nightly-2026-09-22"  # Miri PR #5337 stopped persisting arbitrary env vars into target/ caches
 REL_PATH = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
 OWNER = re.compile(r"@[\w.-]+(/[\w.-]+)?")
 EXC_ID = re.compile(r"EXC-\d{4}")
@@ -136,6 +139,15 @@ def tracked(*patterns):
     return [f for f in (out or "").split("\0") if f]
 
 
+def _glob_parts(pat, path):
+    """Component-wise glob match; '**' spans zero or more path components."""
+    if not pat:
+        return not path
+    if pat[0] == "**":
+        return any(_glob_parts(pat[1:], path[k:]) for k in range(len(path) + 1))
+    return bool(path) and fnmatch.fnmatchcase(path[0], pat[0]) and _glob_parts(pat[1:], path[1:])
+
+
 def version_tuple(v):
     return tuple(int(x) for x in str(v).split("."))
 
@@ -167,9 +179,12 @@ def configured_workspace_dir():
         return "."
     d = ws.get("dir", ".")
     if isinstance(d, str):
-        d = d.rstrip("/") or "."
-        if d == "." or (REL_PATH.fullmatch(d) and "." not in d.split("/") and ".." not in d.split("/")):
-            return d
+        if d == ".":
+            return "."
+        if d and not d.startswith("/"):
+            norm = d.rstrip("/")
+            if norm and REL_PATH.fullmatch(norm) and "." not in norm.split("/") and ".." not in norm.split("/"):
+                return norm
     return "."
 
 
@@ -201,7 +216,7 @@ def validate_profile(p):
     if not isinstance(p, dict):
         raise ProfileError([f"{PROFILE} must be a TOML table"])
     top = {"schema", "policy", "adoption", "workspace", "toolchain", "crates", "build", "test", "fuzz", "feature_sets"}
-    need(p.get("schema") == 1, "schema must be 1")
+    need(type(p.get("schema")) is int and p.get("schema") == 1, "schema must be 1")
     need(set(p) <= top, f"unknown top-level keys: {sorted(set(p) - top)}")
     policy_tbl = table_of("policy")
     need(set(policy_tbl) <= {"owners", "unsafe_owners"}, f"unknown policy keys: {sorted(set(policy_tbl) - {'owners', 'unsafe_owners'})}")
@@ -214,7 +229,8 @@ def validate_profile(p):
     adoption_tbl = table_of("adoption")
     need(set(adoption_tbl) <= {"checks", "ci", "agents", "visibility"}, f"unknown adoption keys: {sorted(adoption_tbl)}")
     checks = adoption_tbl.get("checks", list(DEFAULT_CHECKS))
-    need(isinstance(checks, list) and set(checks) <= set(CHECKS) and len(set(checks)) == len(checks),
+    need(isinstance(checks, list) and all(isinstance(c, str) for c in checks)
+         and set(checks) <= set(CHECKS) and len(set(checks)) == len(checks),
          f"adoption.checks must list distinct checks from {list(CHECKS)}")
     ci = adoption_tbl.get("ci", "reusable")
     need(ci in ("reusable", "standalone"), "adoption.ci must be \"reusable\" or \"standalone\"")
@@ -225,10 +241,13 @@ def validate_profile(p):
     ws_tbl = table_of("workspace")
     need(set(ws_tbl) <= {"dir"}, f"unknown workspace keys: {sorted(ws_tbl)}")
     ws_dir_raw = ws_tbl.get("dir", ".")
-    ws_dir = ws_dir_raw.rstrip("/") or "." if isinstance(ws_dir_raw, str) else "."
-    ws_dir_ok = isinstance(ws_dir_raw, str) and (
-        ws_dir == "." or (bool(REL_PATH.fullmatch(ws_dir)) and "." not in ws_dir.split("/") and ".." not in ws_dir.split("/"))
-    )
+    if isinstance(ws_dir_raw, str) and ws_dir_raw == ".":
+        ws_dir, ws_dir_ok = ".", True
+    elif isinstance(ws_dir_raw, str) and ws_dir_raw and not ws_dir_raw.startswith("/"):
+        ws_dir = ws_dir_raw.rstrip("/")
+        ws_dir_ok = bool(ws_dir and REL_PATH.fullmatch(ws_dir) and "." not in ws_dir.split("/") and ".." not in ws_dir.split("/"))
+    else:
+        ws_dir, ws_dir_ok = ".", False
     need(ws_dir_ok, f"workspace.dir must be \".\" or a relative subdirectory without `.` or `..`: {ws_dir_raw!r}")
     if ws_dir_ok and ws_dir != ".":
         cur = ROOT
@@ -243,7 +262,7 @@ def validate_profile(p):
     tc = table_of("toolchain")
     need(set(tc) <= {"stable", "msrv", "edition", "nightly"}, f"unknown toolchain keys: {sorted(tc)}")
     stable, msrv, edition = tc.get("stable"), tc.get("msrv"), tc.get("edition")
-    need(isinstance(stable, str) and VERSION3.fullmatch(stable), "toolchain.stable must be an exact version such as 1.97.0")
+    need(isinstance(stable, str) and VERSION3.fullmatch(stable), "toolchain.stable must be an exact version such as 1.100.1")
     need(isinstance(msrv, str) and VERSION2.fullmatch(msrv), "toolchain.msrv must be a version such as 1.85")
     need(edition in ("2021", "2024"), "toolchain.edition must be \"2021\" or \"2024\"")
     if isinstance(stable, str) and VERSION3.fullmatch(stable) and isinstance(msrv, str) and VERSION2.fullmatch(msrv):
@@ -257,9 +276,26 @@ def validate_profile(p):
         vals = [v.rstrip("/") for v in vals if isinstance(v, str)]
         names[key] = []
         for v in vals:
-            need(v == "." or (REL_PATH.fullmatch(v) and "." not in v.split("/") and ".." not in v.split("/")), f"crates.{key}: bad path {v!r}")
+            path_ok = v == "." or (bool(REL_PATH.fullmatch(v)) and "." not in v.split("/") and ".." not in v.split("/"))
+            need(path_ok, f"crates.{key}: bad path {v!r}")
+            if not path_ok:
+                continue
+            sym_bad = False
+            if v != ".":
+                cur = ROOT
+                for part in v.split("/"):
+                    cur = cur / part
+                    if cur.is_symlink():
+                        sym_bad = True
+                        break
+            mpath_fs = (ROOT / "Cargo.toml") if v == "." else (ROOT / v / "Cargo.toml")
+            if mpath_fs.is_symlink():
+                sym_bad = True
+            need(not sym_bad, f"crates.{key}: must not traverse symlinks: {v!r}")
+            if sym_bad:
+                continue
             try:
-                manifest = load_toml(f"{v}/Cargo.toml") if (ROOT / v / "Cargo.toml").is_file() else None
+                manifest = load_toml(f"{v}/Cargo.toml") if mpath_fs.is_file() else None
             except tomllib.TOMLDecodeError as e:
                 errs.append(f"crates.{key}: {v}/Cargo.toml is not valid TOML: {e}")
                 manifest = None
@@ -314,8 +350,10 @@ def validate_profile(p):
             if cur.is_symlink():
                 sym_bad = True
                 break
-        need(not sym_bad, f"fuzz.dirs must not traverse symlinks: {v!r}")
         manifest_path = ROOT / v / "Cargo.toml"
+        if manifest_path.is_symlink():
+            sym_bad = True
+        need(not sym_bad, f"fuzz.dirs must not traverse symlinks: {v!r}")
         need(manifest_path.is_file(), f"fuzz.dirs: {v}/Cargo.toml does not exist")
         if sym_bad or not manifest_path.is_file():
             continue
@@ -337,9 +375,23 @@ def validate_profile(p):
                 errs.append(f"fuzz.dirs: {v}/Cargo.toml has invalid [[bin]] target name {tname!r}")
                 continue
             bpath = b.get("path")
-            if isinstance(bpath, str) and not (ROOT / v / bpath).is_file():
-                errs.append(f"fuzz.dirs: {v}/Cargo.toml target {tname!r} points to missing file {bpath!r}")
-                continue
+            if bpath is not None:
+                if not isinstance(bpath, str) or not REL_PATH.fullmatch(bpath) or "." in bpath.split("/") or ".." in bpath.split("/"):
+                    errs.append(f"fuzz.dirs: {v}/Cargo.toml target {tname!r} has invalid path {bpath!r}")
+                    continue
+                bcur = ROOT / v
+                bsym = False
+                for bpart in bpath.split("/"):
+                    bcur = bcur / bpart
+                    if bcur.is_symlink():
+                        bsym = True
+                        break
+                if bsym:
+                    errs.append(f"fuzz.dirs: {v}/Cargo.toml target {tname!r} path must not traverse symlinks: {bpath!r}")
+                    continue
+                if not bcur.is_file():
+                    errs.append(f"fuzz.dirs: {v}/Cargo.toml target {tname!r} points to missing file {bpath!r}")
+                    continue
             if (v, tname) in seen_fuzz:
                 errs.append(f"fuzz.dirs: duplicate fuzz target {v}:{tname}")
                 continue
@@ -349,11 +401,23 @@ def validate_profile(p):
         if fuzz_adopted and not dir_targets:
             errs.append(f"fuzz.dirs: {v}/Cargo.toml defines no [[bin]] fuzz targets (required when \"fuzz\" is in adoption.checks)")
     run_fuzz = fuzz_adopted and bool(fuzz_entries)
+    def valid_nightly(val):
+        if not (isinstance(val, str) and NIGHTLY.fullmatch(val)):
+            return False
+        try:
+            datetime.date.fromisoformat(val.removeprefix("nightly-"))
+            return True
+        except ValueError:
+            return False
     if run_miri or run_fuzz:
-        need(isinstance(nightly, str) and NIGHTLY.fullmatch(nightly),
+        need(valid_nightly(nightly),
              "toolchain.nightly (nightly-YYYY-MM-DD) is required when Miri or fuzz runs")
+        if run_miri and valid_nightly(nightly):
+            need(nightly >= MIRI_MIN_NIGHTLY,
+                 f"toolchain.nightly ({nightly}) must be {MIRI_MIN_NIGHTLY} or newer for Miri "
+                 "(Miri PR #5337 fixed secret-leaking env persistence in cached target/ directories)")
     elif nightly:
-        need(isinstance(nightly, str) and NIGHTLY.fullmatch(nightly), "toolchain.nightly must look like nightly-YYYY-MM-DD")
+        need(valid_nightly(nightly), "toolchain.nightly must look like nightly-YYYY-MM-DD")
     sets = p.get("feature_sets")
     if sets is None:
         sets = [{"id": "default", "args": ""}]
@@ -399,7 +463,7 @@ def validate_profile(p):
         "miri_args": " ".join(f"-p {n}" for n in miri_names),
         "run_fuzz": "true" if run_fuzz else "false",
         "fuzz_matrix": json.dumps(fuzz_entries if run_fuzz else [{"dir": "none", "target": "none"}]),
-        "fuzz_targets": "\n".join(f"{e['dir']} {e['target']}" for e in fuzz_entries),
+        "fuzz_targets": "\n".join(f"{e['dir']} {e['target']}" for e in fuzz_entries) if run_fuzz else "",
         "fuzz_sanitizer": fuzz_sanitizer,
         "fuzz_nightly_seconds": str(fuzz_nightly_seconds),
         "run_ratchet": "true" if ratchet else "false",
@@ -598,11 +662,49 @@ def cmd_verify():
 CHAR_LIT = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^\\'\n])'")
 RAW_STR = re.compile(r'(?:b|c)?r(#*)"')
 
+# Pattern_White_Space as rustc_lexer defines it (NOT str.isspace()).
+RUST_WS = " \t\n\r\x0b\x0c\x85\u200e\u200f\u2028\u2029"
+
+
+def shebang_span(src):
+    """(start, end) of a shebang line at the start of the file, or None. `end` excludes the newline.
+    Mirrors rustc_lexer::strip_shebang: `#!` is an inner attribute when the next token is `[`."""
+    s = 1 if src.startswith("\ufeff") else 0
+    if not src.startswith("#!", s):
+        return None
+    k, n = s + 2, len(src)
+    while k < n:
+        if src[k] in RUST_WS:
+            k += 1
+        elif src.startswith("//", k) and not re.match(r"//(?:!|/(?!/))", src[k:k + 4]):
+            j = src.find("\n", k)
+            k = n if j < 0 else j
+        elif src.startswith("/*", k) and not re.match(r"/\*(?:!|\*(?![*/]))", src[k:k + 4]):
+            depth, k = 1, k + 2
+            while k < n and depth:
+                if src.startswith("/*", k):
+                    depth, k = depth + 1, k + 2
+                elif src.startswith("*/", k):
+                    depth, k = depth - 1, k + 2
+                else:
+                    k += 1
+        else:
+            break
+    if k < n and src[k] == "[":
+        return None
+    j = src.find("\n", s)
+    return s, (n if j < 0 else j)
+
 
 def lex(src):
     """Returns (code, bare): comments become spaces in both; string and char literal contents stay in
     `code` and become spaces in `bare`. Both keep the length and line breaks of `src`."""
     code, bare, i, n = [], [], 0, len(src)
+    sb = shebang_span(src)
+    if sb:   # blank the shebang line first so a quote or `/*` in it cannot open a string or comment
+        pre = src[:sb[0]] + " " * (sb[1] - sb[0])
+        code.append(pre), bare.append(pre)
+        i = sb[1]
 
     def blank(s):
         return re.sub(r"[^\n]", " ", s)
@@ -674,18 +776,43 @@ ATTR = re.compile(r"#\s*(!?)\s*\[")
 SUPPRESS = re.compile(r"\b(?:r#)?(allow|expect)\s*\(")
 RUSTFMT_SKIP = re.compile(r"\b(?:r#)?rustfmt\s*::\s*(?:r#)?skip\b|\b(?:r#)?rustfmt_skip\b")
 IGNORE = re.compile(r"(?:^#\s*\[\s*(?:r#)?ignore\b|\bcfg_attr\s*\(.*?,\s*(?:r#)?ignore\b)", re.S)
-TEST_MOD_OPEN = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\][^;{}]*?\bmod\s+\w+\s*\{\s*(#\s*!\s*\[[^\]]*\]\s*)*$", re.S)
-MOD_ITEM = re.compile(r"\s*(pub(\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*([;{])")
-TEST_MOD_DECL = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
+TEST_MOD_OPEN = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\][^;{}]*?\bmod\s+(?:r#)?\w+\s*\{\s*$", re.S)
+MOD_ITEM = re.compile(r"\s*(pub(\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*([;{])")
+TEST_MOD_DECL = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*;")
+
+
+INNER_PREFIX = re.compile(r"\s*(?:#\s*!\s*\[[^\]]*\]\s*)*", re.S)
+
+
+def in_cfg_test_scope(bare, start, inner):
+    """True if the attribute at `start` lies inside a `#[cfg(test)] mod x { ... }` at any depth."""
+    bal, first = 0, True
+    for idx in range(start - 1, -1, -1):
+        ch = bare[idx]
+        if ch == "}":
+            bal += 1
+        elif ch == "{":
+            if bal:
+                bal -= 1
+                continue
+            if first and inner and not INNER_PREFIX.fullmatch(bare, idx + 1, start):
+                return False   # an inner attribute not at the start of its block: conservative
+            first = False
+            if TEST_MOD_OPEN.search(bare[max(0, idx - 400):idx + 1]):
+                return True
+    return False
 
 
 def attributes(code, bare):
-    """Yields (inner, start, end, text, depth) for every attribute; depth is the brace depth."""
-    depth, pos = 0, 0
+    """Yields (inner, start, end, text, depth) for every attribute; depth tracks {}, (), and [] nesting."""
+    brace, paren, bracket, pos = 0, 0, 0, 0
     for m in ATTR.finditer(bare):
-        depth += bare.count("{", pos, m.start()) - bare.count("}", pos, m.start())
+        brace += bare.count("{", pos, m.start()) - bare.count("}", pos, m.start())
+        paren += bare.count("(", pos, m.start()) - bare.count(")", pos, m.start())
+        bracket += bare.count("[", pos, m.start()) - bare.count("]", pos, m.start())
         pos = m.start()
         end = attr_end(bare, m.end())
+        depth = max(0, brace) + max(0, paren) + max(0, bracket)
         yield m.group(1) == "!", m.start(), end, code[m.start():end], depth
 
 
@@ -884,6 +1011,8 @@ def lint_enforced_without_ratchet(pkg_name, lint, root_manifest, meta, entries):
         tool, name = "clippy", lint.split("::", 1)[1]
     elif lint.startswith("rustdoc::"):
         tool, name = "rustdoc", lint.split("::", 1)[1]
+    elif lint.startswith("cargo::"):
+        tool, name = "cargo", lint.split("::", 1)[1]
     else:
         tool, name = "rust", lint
     for _, p in members(meta).items():
@@ -985,6 +1114,8 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
                 if norm_version(new_stable) < norm_version(old_stable):
                     r.fail("P02", f"toolchain.stable goes down from {old_stable} to {new_stable}")
             new_ad = profile.get("adoption")
+            if new_ad is None:
+                new_ad = {}
             if isinstance(new_ad, dict):
                 new_checks = new_ad.get("checks", list(DEFAULT_CHECKS))
                 if isinstance(new_checks, list) and all(isinstance(x, str) for x in new_checks):
@@ -1061,34 +1192,102 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
                                           f"keep the lint or register a lint-config exception for {name}")
     if meta and isinstance(root_manifest, dict):
         ws_lints = (root_manifest.get("workspace") or {}).get("lints") or {}
-        old_member_by_name = {}
-        if old_ws_dir != ws_dir:
-            old_files = git("ls-tree", "-r", "--name-only", base) or ""
-            for f in old_files.splitlines():
-                if f == "Cargo.toml" or f.endswith("/Cargo.toml"):
-                    raw_oc = git("show", f"{base}:{f}")
-                    if not raw_oc:
-                        continue
-                    try:
-                        om = tomllib.loads(raw_oc)
-                    except tomllib.TOMLDecodeError:
-                        continue
-                    pname = (om.get("package") or {}).get("name") if isinstance(om.get("package"), dict) else None
-                    if isinstance(pname, str):
-                        old_member_by_name[pname] = om
+        old_member_by_name = None
+        renames = {}
+        rn_parts = (git("diff", "-z", "--name-status", "-M", "--diff-filter=R", base, "--") or "").split("\0")
+        rk = 0
+        while rk + 2 < len(rn_parts):
+            if rn_parts[rk].startswith("R"):
+                rn_old, rn_new = rn_parts[rk + 1], rn_parts[rk + 2]
+                if all(x == "Cargo.toml" or x.endswith("/Cargo.toml") for x in (rn_old, rn_new)):
+                    renames[rn_new] = rn_old
+                rk += 3
+            else:
+                rk += 1
+
+        base_members_cache = None
+
+        def base_member_manifests():
+            """Manifest paths that were real workspace members (or the root package) at base."""
+            nonlocal base_members_cache
+            if base_members_cache is not None:
+                return base_members_cache
+            raw_ws = git("show", f"{base}:{old_ws_cargo}")
+            try:
+                wm = tomllib.loads(raw_ws) if raw_ws else {}
+            except tomllib.TOMLDecodeError:
+                wm = {}
+            found = set()
+            if isinstance(wm.get("package"), dict):
+                found.add(old_ws_cargo)
+            wsd = wm.get("workspace")
+            if not isinstance(wsd, dict):
+                base_members_cache = found
+                return found
+            ws_base = old_ws_dir or "."
+
+            def norm(e):
+                if not isinstance(e, str):
+                    return None
+                return posixpath.normpath(posixpath.join(ws_base, e)).rstrip("/")
+
+            def split(s):
+                return [] if s == "." else s.split("/")
+
+            raw_members = wsd.get("members")
+            raw_exclude = wsd.get("exclude")
+            pats = [n for n in map(norm, raw_members if isinstance(raw_members, list) else []) if n]
+            excl = [n for n in map(norm, raw_exclude if isinstance(raw_exclude, list) else []) if n]
+            literal = {n for n in pats if not any(c in n for c in "*?[")}
+            for f in (git("ls-tree", "-r", "-z", "--name-only", base) or "").split("\0"):
+                if not (f == "Cargo.toml" or f.endswith("/Cargo.toml")):
+                    continue
+                d = posixpath.dirname(f) or "."
+                if not any(_glob_parts(split(x), split(d)) for x in pats):
+                    continue
+                if d not in literal and any(d == x or d.startswith(x + "/") for x in excl):
+                    continue
+                found.add(f)
+            base_members_cache = found
+            return found
+
+        def load_old_members():
+            nonlocal old_member_by_name
+            if old_member_by_name is not None:
+                return old_member_by_name
+            old_member_by_name = {}
+            cur_paths = {rel(cp["manifest_path"]) for cp in members(meta).values()}
+            by_name = {}
+            for f in sorted(base_member_manifests() - cur_paths):
+                raw_oc = git("show", f"{base}:{f}")
+                if not raw_oc:
+                    continue
+                try:
+                    om = tomllib.loads(raw_oc)
+                except tomllib.TOMLDecodeError:
+                    continue
+                pname = (om.get("package") or {}).get("name") if isinstance(om.get("package"), dict) else None
+                if isinstance(pname, str):
+                    by_name.setdefault(pname, []).append(om)
+            for pname, oms in by_name.items():
+                if len(oms) == 1:
+                    old_member_by_name[pname] = oms[0]
+            return old_member_by_name
         for mpath, p in sorted(members(meta).items()):
             mwhere = rel(p["manifest_path"])
             if mwhere == ws_cargo:
                 continue
             old_mm = None
             old_mc = git("show", f"{base}:{mwhere}")
+            if not old_mc and mwhere in renames and renames[mwhere] in base_member_manifests():
+                old_mc = git("show", f"{base}:{renames[mwhere]}")
             if old_mc:
                 try:
                     old_mm = tomllib.loads(old_mc)
                 except tomllib.TOMLDecodeError:
                     old_mm = None
-            elif p["name"] in old_member_by_name:
-                old_mm = old_member_by_name[p["name"]]
+            else:
+                old_mm = load_old_members().get(p["name"])
             if not old_mm:
                 continue
             try:
@@ -1113,7 +1312,7 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
                         name = lint if tool == "rust" else f"{tool}::{lint}"
                         if not any(
                             e["valid"] and e.get("kind") == "lint-config" and name in e["lints"]
-                            and (in_scope(mpath, e["scope"]) or e.get("scope") in {"workspace", "Cargo.toml", mwhere})
+                            and (in_scope(mpath, e["scope"]) or e.get("scope") in {"workspace", ws_cargo, "Cargo.toml", mwhere})
                             for e in (entries or {}).values()
                         ):
                             r.fail("P02", f"{mwhere}: lint {name} lowered or removed ({old_lvl!r} -> {new_lvl!r}) compared to {base}; "
@@ -1297,6 +1496,12 @@ def check_cargo_config(r, entries, ws_dir="."):
                 if not any(e["valid"] and e.get("kind") == "cargo-config" and e.get("scope") == scope for e in entries.values()):
                     r.fail("P05", f"{nf}: [profile.{pname}] retries > 0 hides flaky tests; "
                                   f"remove it or register a cargo-config exception with scope = \"{scope}\"")
+            pst = ptbl.get("slow-timeout")
+            if isinstance(pst, dict) and pst.get("on-timeout") == "pass":
+                scope = f"nextest.profile.{pname}.slow-timeout.on-timeout"
+                if not any(e["valid"] and e.get("kind") == "cargo-config" and e.get("scope") == scope for e in entries.values()):
+                    r.fail("P05", f"{nf}: [profile.{pname}] slow-timeout.on-timeout = \"pass\" turns timeouts into passes; "
+                                  f"remove it or register a cargo-config exception with scope = \"{scope}\"")
             overrides = ptbl.get("overrides")
             if isinstance(overrides, list):
                 for ov in overrides:
@@ -1355,7 +1560,7 @@ def check_toolchain(r, plan, meta, msrv_adopted=True, ws_dir="."):
             tc_tbl = tc.get("toolchain")
             if not isinstance(tc_tbl, dict) or tc_tbl.get("channel") != plan["toolchain"]:
                 r.fail("P06", f"{tc_path} channel must equal toolchain.stable ({plan['toolchain']})")
-    for path, p in members(meta).items():
+    for path, p in (members(meta).items() if meta else ()):
         where = rel(p["manifest_path"])
         if not msrv_adopted:
             pass
@@ -1367,10 +1572,11 @@ def check_toolchain(r, plan, meta, msrv_adopted=True, ws_dir="."):
             r.warn("P06", f"{where}: rust-version {p['rust_version']} is above toolchain.msrv; the MSRV job builds it anyway")
         if int(p.get("edition", "2015")) > int(plan["edition"]):
             r.fail("P06", f"{where}: edition {p['edition']} is newer than toolchain.edition ({plan['edition']})")
-    fmt_names = [ws_path(n, ws_dir) for n in ("rustfmt.toml", ".rustfmt.toml")]
-    if ws_dir != ".":
-        fmt_names += ["rustfmt.toml", ".rustfmt.toml"]
-    for name in dict.fromkeys(fmt_names):
+    fmt_names = list(dict.fromkeys([ws_path(n, ws_dir) for n in ("rustfmt.toml", ".rustfmt.toml")] + (["rustfmt.toml", ".rustfmt.toml"] if ws_dir != "." else [])))
+    present_fmt = [c for c in fmt_names if (ROOT / c).is_file()]
+    if len(present_fmt) > 1:
+        r.fail("P06", f"conflicting rustfmt config files {present_fmt}; keep only one")
+    for name in present_fmt:
         try:
             fmt = load_toml(name)
         except tomllib.TOMLDecodeError as e:
@@ -1380,12 +1586,13 @@ def check_toolchain(r, plan, meta, msrv_adopted=True, ws_dir="."):
             if fmt.get("disable_all_formatting") is True:
                 r.fail("P06", f"{name}: disable_all_formatting = true disables rustfmt checks")
             for key in ("edition", "style_edition"):
-                if key in fmt and str(fmt[key]) != plan["edition"]:
+                if key in fmt and (not isinstance(fmt[key], str) or fmt[key] != plan["edition"]):
                     r.fail("P06", f"{name}: {key} must equal toolchain.edition ({plan['edition']})")
-    clippy_names = [ws_path(n, ws_dir) for n in ("clippy.toml", ".clippy.toml")]
-    if ws_dir != ".":
-        clippy_names += ["clippy.toml", ".clippy.toml"]
-    for name in dict.fromkeys(clippy_names):
+    clippy_names = list(dict.fromkeys([ws_path(n, ws_dir) for n in ("clippy.toml", ".clippy.toml")] + (["clippy.toml", ".clippy.toml"] if ws_dir != "." else [])))
+    present_clippy = [c for c in clippy_names if (ROOT / c).is_file()]
+    if len(present_clippy) > 1:
+        r.fail("P06", f"conflicting clippy config files {present_clippy}; keep only one")
+    for name in present_clippy:
         try:
             ccfg = load_toml(name)
         except tomllib.TOMLDecodeError as e:
@@ -1394,11 +1601,11 @@ def check_toolchain(r, plan, meta, msrv_adopted=True, ws_dir="."):
         if ccfg is None:
             continue
         if "msrv" in ccfg:
-            c_msrv = str(ccfg["msrv"])
-            if VERSION2.fullmatch(c_msrv) and norm_version(c_msrv) == norm_version(plan["msrv"]):
+            c_msrv = ccfg["msrv"]
+            if isinstance(c_msrv, str) and VERSION2.fullmatch(c_msrv) and norm_version(c_msrv) == norm_version(plan["msrv"]):
                 r.warn("P06", f"{name}: `msrv` duplicates Cargo.toml rust-version ({plan['msrv']}); remove it so rust-version stays the single source of truth")
             else:
-                r.fail("P06", f"{name}: `msrv` ({ccfg['msrv']!r}) diverges from toolchain.msrv ({plan['msrv']}); remove it from {name}")
+                r.fail("P06", f"{name}: `msrv` ({c_msrv!r}) diverges from toolchain.msrv ({plan['msrv']}); remove it from {name}")
         for key in ("disallowed-methods", "disallowed-types", "disallowed-macros"):
             if key not in ccfg:
                 continue
@@ -1543,7 +1750,7 @@ def ratchet_compare(path, update, init=False):
         if pathlib.Path(f).is_absolute() or not (ROOT / f).is_file():
             continue   # an expansion of a macro from a dependency: not this repository's file
         pkg = dir_pkg.get(rel(pathlib.Path(msg.get("manifest_path", "")).parent))
-        key = (code, f, span["line_start"], span["column_start"])
+        key = (pkg, code, f, span["line_start"], span["column_start"])
         if key in seen:   # --all-targets compiles a library twice (lib and its tests)
             continue
         seen.add(key)
@@ -1769,7 +1976,7 @@ def check_suppressions(r, entries, meta, check_lints=True, check_ignores=True):
     tests = test_files(meta) if meta else set()
     files = tracked("*.rs")
     cfg_test_cands, prod_mod_cands = set(), set()
-    mod_decl_rx = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
+    mod_decl_rx = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*;")
     for f in files:   # files declared ONLY as `#[cfg(test)] mod name;` are test code too
         try:
             code, bare = lex((ROOT / f).read_text(encoding="utf-8"))
@@ -1836,7 +2043,8 @@ def check_suppressions(r, entries, meta, check_lints=True, check_ignores=True):
             groups = [n for n in names if n in GROUP_LINTS]
             wide = False
             if inner:
-                wide = skip or (not is_test and not TEST_MOD_OPEN.search(bare[max(0, start - 400):start]))
+                in_test_mod = not is_test and in_cfg_test_scope(bare, start, True)
+                wide = skip or (not is_test and not in_test_mod)
             else:
                 pos, k2 = end, k + 1   # outer attribute: find the item it decorates
                 group = [bare[start:end]]
@@ -1848,7 +2056,8 @@ def check_suppressions(r, entries, meta, check_lints=True, check_ignores=True):
                     group.append(bare[attrs[j][1]:attrs[j][2]])
                     j -= 1
                 wide = bool(MOD_ITEM.match(bare, pos)) and (skip or (not is_test and
-                    not any(re.search(r"cfg\s*\(\s*test\s*\)", g) for g in group)))
+                    not any(re.search(r"cfg\s*\(\s*test\s*\)", g) for g in group)
+                    and not in_cfg_test_scope(bare, start, False)))
             if wide or groups:
                 cite_ok(r, "P09", where, text, entries, "lint", f, names if wide else groups)
 
@@ -1881,6 +2090,10 @@ def check_references(r, entries):
 
 
 def check_deny(r, entries, ws_dir="."):
+    shadow_candidates = [".config/deny.toml"] + ([ws_path(".config/deny.toml", ws_dir)] if ws_dir != "." else [])
+    for shadow in dict.fromkeys(shadow_candidates):
+        if (ROOT / shadow).is_file():
+            r.fail("P11", f"{shadow}: shadow cargo-deny config is forbidden; keep all deny rules in deny.toml")
     ws_deny = ws_path("deny.toml", ws_dir)
     deny_file = ws_deny if (ROOT / ws_deny).is_file() else "deny.toml"
     try:
@@ -2065,7 +2278,7 @@ def strip_yaml_comment(line):
     while i < n:
         ch = line[i]
         if q is None:
-            if ch in ("'", '"'):
+            if ch in ("'", '"') and (i == 0 or line[i - 1].isspace() or line[i - 1] in ":,[{-"):
                 q = ch
             elif ch == "#" and (i == 0 or line[i - 1].isspace()):
                 return line[:i]
@@ -2082,6 +2295,100 @@ def strip_yaml_comment(line):
                 q = None
         i += 1
     return line
+
+
+def yaml_flow_split(buf, start):
+    """buf[start] is '[' or '{'. Return (status, items, end): status 'ok' | 'open' | 'bad';
+    items = [(text, offset_in_buf)] stripped top-level entries (empty ones dropped); end = index after the closer."""
+    pairs = {"[": "]", "{": "}"}
+    stack, items, q = [buf[start]], [], None
+    seg, i, n = start + 1, start + 1, len(buf)
+
+    def add(a, b):
+        raw = buf[a:b]
+        if raw.strip():
+            items.append((raw.strip(), a + len(raw) - len(raw.lstrip())))
+
+    while i < n:
+        ch = buf[i]
+        if q is None:
+            if ch in ("'", '"') and (buf[i - 1].isspace() or buf[i - 1] in "[{,:"):
+                q = ch
+            elif ch in pairs:
+                stack.append(ch)
+            elif ch in "]}":
+                if pairs[stack[-1]] != ch:
+                    return "bad", items, i
+                stack.pop()
+                if not stack:
+                    add(seg, i)
+                    return "ok", items, i + 1
+            elif ch == "," and len(stack) == 1:
+                add(seg, i)
+                seg = i + 1
+        elif q == "'":
+            if ch == "'":
+                if i + 1 < n and buf[i + 1] == "'":
+                    i += 1
+                else:
+                    q = None
+        elif ch == "\\" and i + 1 < n:
+            i += 1
+        elif ch == '"':
+            q = None
+        i += 1
+    return "open", items, n
+
+
+def flow_kv(item):
+    """First depth-0, unquoted ':' followed by whitespace/end or right after a closing quote.
+    Returns (key, value, value_offset_in_item); without such ':' returns (item.strip(), "", len(item))."""
+    q, depth, i, n = None, 0, 0, len(item)
+    while i < n:
+        ch = item[i]
+        if q is None:
+            if ch in ("'", '"') and (i == 0 or item[i - 1].isspace() or item[i - 1] in "[{,:"):
+                q = ch
+            elif ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth -= 1
+            elif ch == ":" and depth == 0 and (
+                    i + 1 == n or item[i + 1].isspace() or (i > 0 and item[i - 1] in "'\"")):
+                val = item[i + 1:]
+                return item[:i].strip(), val.strip(), i + 1 + len(val) - len(val.lstrip())
+        elif q == "'":
+            if ch == "'":
+                if i + 1 < n and item[i + 1] == "'":
+                    i += 1
+                else:
+                    q = None
+        elif ch == "\\" and i + 1 < n:
+            i += 1
+        elif ch == '"':
+            q = None
+        i += 1
+    return item.strip(), "", n
+
+
+def flow_key(item):
+    return flow_kv(item)[0]
+
+
+def flow_value(item):
+    return flow_kv(item)[1]
+
+
+def collect_flow(lines, i, col):
+    """Collect a flow collection starting at lines[i][col:], joining continuation lines with newlines.
+    Returns (status, items, i_end, end_idx, buf)."""
+    buf = lines[i][col:]
+    status, items, end = yaml_flow_split(buf, 0)
+    while status == "open" and i + 1 < len(lines):
+        i += 1
+        buf += "\n" + lines[i]
+        status, items, end = yaml_flow_split(buf, 0)
+    return status, items, i, end, buf
 
 
 def workflow_triggers(text):
@@ -2119,15 +2426,40 @@ def workflow_triggers(text):
         tok = raw_tok.strip()
         if not tok:
             return
+        while re.match(r"^(?:&\S+|!\S+)", tok):
+            tok = re.sub(r"^(?:&\S+|!\S+)\s*", "", tok)
+        if not tok:
+            return
+        if "\n" in tok:
+            unsupported.add(f"multiline quoted scalar `{tok}` under `on:`")
+            return
+        if re.match(r"^\?(\s|$)", tok):
+            unsupported.add(f"explicit key `{tok}` under `on:`")
+            return
         if tok.startswith("*"):
             unsupported.add(f"YAML alias `{tok}` under `on:`")
             return
-        if tok.startswith('"') and tok.endswith('"') and "\\" in tok:
-            unsupported.add(f"escaped double-quoted scalar `{tok}` under `on:`")
+        if tok.startswith(("[", "{")):
+            unsupported.add(f"flow collection `{tok}` under `on:`")
+            return
+        if (tok.startswith('"') and "\\" in tok) or (tok[0] in ("'", '"') and (len(tok) < 2 or tok[-1] != tok[0])):
+            unsupported.add(f"escaped or multiline quoted scalar `{tok}` under `on:`")
             return
         t = tok.strip("'\"")
         if t:
             triggers.add(t)
+
+    def record_flow(i0, col, opener, record=True):
+        status, items, i_end, end_idx, buf = collect_flow(lines, i0, col)
+        if status != "ok":
+            unsupported.add("unterminated or unbalanced flow collection under `on:`")
+        else:
+            if buf[end_idx:].strip():
+                unsupported.add("unexpected text after flow collection under `on:`")
+            if record:
+                for item_text, _off in items:
+                    record_trigger(flow_key(item_text) if opener == "{" else item_text)
+        return i_end
 
     i, n = 0, len(lines)
     while i < n:
@@ -2144,20 +2476,9 @@ def workflow_triggers(text):
             rest = re.sub(r"^(?:&\S+|!\S+)\s*", "", rest)
         if rest:
             if rest.startswith(("[", "{")):
-                open_ch, close_ch = rest[0], "]" if rest[0] == "[" else "}"
-                buf, depth = rest, rest.count(open_ch) - rest.count(close_ch)
-                while depth > 0 and i + 1 < n:
-                    i += 1
-                    buf += " " + lines[i].strip()
-                    depth += lines[i].count(open_ch) - lines[i].count(close_ch)
-                inner = buf.strip()
-                if inner.startswith(open_ch) and inner.endswith(close_ch):
-                    inner = inner[1:-1]
-                for item in inner.split(","):
-                    part = item.split(":", 1)[0] if open_ch == "{" else item
-                    record_trigger(part)
-            else:
-                record_trigger(rest)
+                i = record_flow(i, len(line) - len(rest), rest[0]) + 1
+                continue
+            record_trigger(rest)
             i += 1
             continue
         i += 1
@@ -2175,12 +2496,177 @@ def workflow_triggers(text):
             if child_indent is None:
                 child_indent = indent
             if indent == child_indent:
+                if body.startswith(("[", "{")):
+                    i = record_flow(i, indent, body[0]) + 1
+                    continue
                 if body.startswith("-"):
                     record_trigger(body[1:])
                 elif ":" in body:
                     record_trigger(body.split(":", 1)[0])
+                    val = body.split(":", 1)[1].strip()
+                    while re.match(r"^(?:&\S+|!\S+)", val):
+                        val = re.sub(r"^(?:&\S+|!\S+)\s*", "", val)
+                    if val.startswith(("[", "{")):
+                        i = record_flow(i, len(cur) - len(val), val[0], False) + 1
+                        continue
+                elif body[0] in ("'", '"') or "\\" in body:
+                    unsupported.add(f"multiline or quoted scalar `{body}` under `on:`")
             i += 1
     return triggers, unsupported
+
+
+YAML_VERSION_KEYS = frozenset(("toolchain", "rust", "rust-version", "msrv", "rustup_toolchain"))
+YAML_PROP = re.compile(r"(?:&[^\s,\[\]{}]+|!<[^>\s]*>|![^\s,\[\]{}]*)(?:\s+|$)")
+YAML_BLOCK_HDR = re.compile(r"[|>](?:[1-9][+-]?|[+-][1-9]?)?")
+YAML_FLOAT = re.compile(r"[+-]?\d[\d_]*\.\d[\d_]*")
+YAML_KEY = re.compile(r"""^(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\s'"\[{?][^:]*?))[ \t]*:(?:[ \t]+(.*)|$)""")
+YAML_DASH = re.compile(r"-(?:[ \t]+|$)")
+
+
+def _yaml_classify(v):
+    """Classify a YAML value as (kind, offset of its content after node properties)."""
+    pos = len(v) - len(v.lstrip())
+    is_str = False
+    while True:
+        m = YAML_PROP.match(v, pos)
+        if not m:
+            break
+        is_str = is_str or m.group(0).strip() in ("!!str", "!<tag:yaml.org,2002:str>")
+        pos = m.end()
+    rest = v[pos:].strip()
+    if is_str:
+        return "str", pos
+    if not rest:
+        return "empty", pos
+    if rest[0] in ("[", "{"):
+        return "flow", pos
+    if rest[0] in ("'", '"', "*"):
+        return "str", pos
+    if YAML_BLOCK_HDR.fullmatch(rest):
+        return "block", pos
+    if YAML_FLOAT.fullmatch(rest):
+        return "float", pos
+    return "plain", pos
+
+
+def yaml_unquoted_float_versions(raw):
+    """Sorted 1-based line numbers where a Rust version key holds an unquoted YAML float such as 1.100."""
+    lines = [strip_yaml_comment(ln).rstrip() for ln in raw.splitlines()]
+    flagged = set()
+
+    def unquote(k):
+        pos = 0
+        while True:
+            pm = YAML_PROP.match(k, pos)
+            if not pm:
+                break
+            pos = pm.end()
+        k = k[pos:].strip()
+        if len(k) >= 2 and k[0] == k[-1] and k[0] in ("'", '"'):
+            return k[1:-1].replace("''", "'") if k[0] == "'" else k[1:-1]
+        return k
+
+    def descend(buf, pos, ver, first):
+        if pos < len(buf) and buf[pos] in ("[", "{"):
+            status, items, _ = yaml_flow_split(buf, pos)
+            if status == "ok":
+                check_flow(buf, items, buf[pos] == "{", ver, first)
+
+    def check_flow(buf, items, is_map, ver, first):
+        for text, off in items:
+            if is_map:
+                k, val, rel = flow_kv(text)
+                kind, voff = _yaml_classify(val)
+                is_ver = unquote(k).lower() in YAML_VERSION_KEYS
+                if kind == "float" and is_ver:
+                    flagged.add(first + buf.count("\n", 0, off + rel))
+                elif kind == "flow":
+                    descend(buf, off + rel + voff, is_ver, first)
+            else:
+                kind, voff = _yaml_classify(text)
+                if kind == "float" and ver:
+                    flagged.add(first + buf.count("\n", 0, off))
+                elif kind == "flow":
+                    descend(buf, off + voff, False, first)
+
+    def value(v, col, i, ver):
+        kind, off = _yaml_classify(v)
+        if kind == "float":
+            if ver:
+                flagged.add(i + 1)
+        elif kind == "flow":
+            status, items, i_end, _, buf = collect_flow(lines, i, col + off)
+            if status == "ok":
+                check_flow(buf, items, buf[0] == "{", ver, i + 1)
+            return i_end + 1, kind
+        return i + 1, kind
+
+    scalar_kinds = ("float", "block", "plain", "str")
+    skip_col = None
+    pending = None
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+        if skip_col is not None:
+            if not stripped or indent > skip_col:
+                i += 1
+                continue
+            skip_col = None
+        if not stripped:
+            i += 1
+            continue
+        if stripped in ("---", "...") or stripped.startswith("%"):
+            pending = None
+            i += 1
+            continue
+        col, dash_col = indent, None
+        body = line[indent:]
+        while True:
+            dm = YAML_DASH.match(body)
+            if not dm:
+                break
+            dash_col = col
+            col += dm.end()
+            body = body[dm.end():]
+        if not body:
+            i += 1
+            continue
+        if pending is not None:
+            has_dash = dash_col is not None
+            if (indent >= pending) if has_dash else (indent > pending):
+                if not YAML_KEY.match(body):
+                    i, kind = value(body, col, i, True)
+                    if kind in scalar_kinds:
+                        skip_col = dash_col if has_dash else pending
+                    if not has_dash:
+                        pending = None
+                    continue
+            pending = None
+        m = YAML_KEY.match(body)
+        if m:
+            if m.group(1) is not None:
+                key = m.group(1)
+            elif m.group(2) is not None:
+                key = m.group(2).replace("''", "'")
+            else:
+                key = m.group(3).strip()
+            val = m.group(4) or ""
+            vcol = col + (m.start(4) if m.group(4) is not None else len(body))
+            is_ver = key.lower() in YAML_VERSION_KEYS
+            i, kind = value(val, vcol, i, is_ver)
+            if kind == "empty":
+                if is_ver:
+                    pending = col
+            elif kind in scalar_kinds:
+                skip_col = col
+        elif body[0] in ("[", "{"):
+            i, _ = value(body, col, i, False)
+        else:
+            skip_col = dash_col if dash_col is not None else indent
+            i += 1
+    return sorted(flagged)
 
 
 def check_workflows(r, entries):
@@ -2197,6 +2683,10 @@ def check_workflows(r, entries):
                 r.fail("P15", f"{f}: {form} cannot be audited statically; write plain trigger names or register a workflow exception")
         if f != CALLER and re.search(r"/\.github/workflows/rust-ci\.ya?ml@", text):
             r.fail("P15", f"{f}: only {CALLER} may call rust-ci.yml")
+        src = text.splitlines()
+        for lineno in yaml_unquoted_float_versions(raw):
+            r.fail("P15", f"{f}:{lineno}: unquoted two-part Rust version ({src[lineno - 1].strip()!r}); "
+                          "quote it as a string so YAML 1.1 does not truncate versions like 1.100 to float 1.1")
     text = read(CALLER)
     try:
         lock = load_toml(LOCK) or {}
@@ -2205,20 +2695,20 @@ def check_workflows(r, entries):
     repo = os.environ.get("POLICY_REPO") or lock.get("source", "")
     if text is not None and adoption()["ci"] == "reusable":
         stripped = "\n".join(line.split("#", 1)[0] for line in text.splitlines())
-        for m in re.finditer(r"(?m)^\s*branches:[ \t]*(.*)$", stripped):
+        for m in re.finditer(r"(?m)^[ \t]*branches:[ \t]*(.*)$", stripped):
             val = m.group(1).strip()
             if val in ("[]", '[""]', "['']"):
                 r.fail("P15", f"{CALLER}: `branches:` filter cannot be empty ({val!r}); list protected branches or remove it")
             elif not val:
-                # YAML block sequence follows; ensure at least one non-empty item at deeper indent
-                indent = len(m.group(0)) - len(m.group(0).lstrip())
+                # YAML block sequence follows; ensure at least one non-empty item at same or deeper indent
+                indent = len(m.group(0)) - len(m.group(0).lstrip(" \t"))
                 rest = stripped[m.end() + 1:].splitlines()
                 items = []
                 for line in rest:
                     if not line.strip():
                         continue
-                    cur_indent = len(line) - len(line.lstrip())
-                    if cur_indent <= indent:
+                    cur_indent = len(line) - len(line.lstrip(" \t"))
+                    if cur_indent < indent or (cur_indent == indent and not line.lstrip(" \t").startswith("-")):
                         break
                     items.append(line.strip())
                 if not any(it.startswith("-") and it[1:].strip() not in ("", '""', "''") for it in items):

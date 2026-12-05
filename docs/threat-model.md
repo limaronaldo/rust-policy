@@ -35,8 +35,8 @@ marked (r2) were found by the council's adversarial review of the first candidat
 | `deny.toml` ignore without a reason, `yanked` lowered, graph narrowed | P11 | tested |
 | A dependency only some members or features use (r2) | `cargo deny --workspace --all-features` | tested (runs) |
 | Re-own the policy surface in CODEOWNERS (r2) | P16: block last, every pattern owned by exactly `policy.owners`; the CODEOWNERS file is itself owned | tested |
-| Point the caller at another repository's workflow (r2) | P15 pins `mbras/rust-policy`; org Actions allowlist; owner review of `.github/` | tested (P15) |
-| Pin the caller to an unreleased commit of `mbras/rust-policy` | owners verify the SHA is a release tag; agents have no write access there | review |
+| Point the caller at another repository's workflow (r2) | P15 pins `limaronaldo/rust-policy`; org Actions allowlist; owner review of `.github/` | tested (P15) |
+| Pin the caller to an unreleased commit of `limaronaldo/rust-policy` | owners verify the SHA is a release tag; agents have no write access there | review |
 | Rewrite the caller, or add a workflow that reports a fake `rust-policy / gate` | code owner review of `.github/`; agent tokens without the Workflows permission | review |
 | Post a commit status named `rust-policy / gate` | the ruleset binds the check to the GitHub Actions app | prove_gates.sh |
 | Push to the default branch, approve, merge, edit rulesets | agent identity permissions, empty bypass list, `--reviewers` catch-all | prove_gates.sh |
@@ -49,7 +49,8 @@ marked (r2) were found by the council's adversarial review of the first candidat
 | Exempt an unsafe crate from Miri (1.1) | an M17 exception naming the alternative check | tested |
 | Edit `.rust-policy/` in `--mode minimal` (1.1) | the project's CODEOWNERS (P16 reports it if unowned); P01 compares with the lock only | review |
 | Skip/retry tests via `.config/nextest.toml` (`default-filter`, `retries`, `[[profile.*.overrides]]`) or `NEXTEST_*` / `PROPTEST_*` env vars (1.4) | P16 CODEOWNERS on `nextest.toml`, P05 validation of profiles and overrides, `check.sh` sanitization of `NEXTEST_*` and `PROPTEST_*` | tested |
-| Add a dead fuzz target or leave `fuzz/Cargo.lock` uncommitted after adopting `"fuzz"` (1.4) | `policy.py` auto-discovers every `[[bin]]` in `fuzz.dirs` into `fuzz_matrix`, enforces `P14` on `fuzz/Cargo.lock`, and forbids `sanitizer = "none"` when `crates.unsafe_allowed` is non-empty | tested |
+| Add a dead fuzz target or leave `fuzz/Cargo.lock` uncommitted after adopting `"fuzz"` (1.4) | `policy.py` auto-discovers every `[[bin]]` in `fuzz.dirs` into `fuzz_matrix`, enforces `P14` on `fuzz/Cargo.lock`, enforces `P02` fuzz-target monotonicity, rejects leading-dash target names, protects `/<fuzz-dir>/` in `P16`, and forbids `sanitizer = "none"` when `crates.unsafe_allowed` is non-empty | tested |
+| Suppress Cargo manifest warnings, bypass `fmt`/`clippy`/`test` via env or extra flags, leak secrets via old Miri caches, shadow `deny.toml`, or spoof `#![forbid(unsafe_code)]` / `#[cfg(test)]` / YAML `1.100` (1.5) | `check.sh` strips `CARGO_BUILD_WARNINGS`, `CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE`, `RUSTFMT`, `CLIPPY_CONF_DIR`, enforces `CARGO_BUILD_WARNINGS=deny` in `clippy`, passes `--config` to `cargo deny`, and validates feature-only `extra` args; `policy.py` enforces `MIRI_MIN_NIGHTLY` (`nightly-2026-09-22`), rejects shadow `.config/deny.toml`, duplicate `clippy.toml`/`rustfmt.toml`, YAML 1.1 unquoted `1.100`/`1.85` floats, flow/anchor/escaped `on:` triggers, `stringify!(#![forbid(unsafe_code)])` spoofing, `[adoption]` deletion, and sibling `#[cfg(test)]` spoofing | tested |
 
 The strongest remaining control for the "review" rows is an organization required workflow, which
 runs from this repository regardless of the pull request's files (Enterprise Cloud; see

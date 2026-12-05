@@ -68,6 +68,9 @@ if exe == "cargo" and "metadata" in args:
             {"id": p, "name": p, "features": {"probe": []} if p == "core" else {},
              "dependencies": [{"name": "core"}] if p == "app" else []}
             for p in ["core", "ffi", "app"]]}))
+if exe == "cargo" and args[:2] == ["deny", "--help"]:
+    if os.environ.get("FAKE_DENY_V20"):
+        print("  -c, --config <CONFIG>")
 if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STATUS", "0")))
 ''')
             path.chmod(0o755)
@@ -242,18 +245,27 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
             "CARGO_PROFILE_DEV_DEBUG_ASSERTIONS": "false",
             "CARGO_PROFILE_TEST_OVERFLOW_CHECKS": "false",
             "CARGO_PROFILE_TEST_DEBUG_ASSERTIONS": "false",
+            "CARGO_RESOLVER_INCOMPATIBLE_PUBLISH_AGE": "allow",
+            "CLIPPY_CONF_DIR": "/tmp/evil-clippy",
+            "RUSTFMT": "/usr/bin/true",
         }
         self.env.update(bypass)
+        self.env["CARGO_BUILD_WARNINGS"] = "allow"
         self.env["LC_ALL"] = "pt_BR.UTF-8"
         self.env["CARGO_TARGET_DIR"] = "/tmp/keep-cache"
         self.env["CARGO_TERM_COLOR"] = "always"
         result = self.run_check("clippy")
         self.assertEqual(result.returncode, 0, result.stderr)
-        cargo_envs = [e["env"] for e in self.envs if e["exe"] == "cargo"]
-        self.assertTrue(cargo_envs, self.envs)
-        for env in cargo_envs:
+        cargo_recs = [e for e in self.envs if e["exe"] == "cargo"]
+        self.assertTrue(cargo_recs, self.envs)
+        for rec in cargo_recs:
+            env = rec["env"]
             for key in bypass:
                 self.assertNotIn(key, env)
+            if rec["args"][:1] == ["clippy"]:
+                self.assertEqual(env.get("CARGO_BUILD_WARNINGS"), "deny")
+            else:
+                self.assertNotIn("CARGO_BUILD_WARNINGS", env)
             self.assertEqual(env.get("LC_ALL"), "C")
             self.assertEqual(env.get("CARGO_TERM_COLOR"), "never")
             self.assertEqual(env.get("CARGO_TARGET_DIR"), "/tmp/keep-cache")
@@ -542,6 +554,117 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
         self.env["RP_TEST_FUZZ_MISSING"] = "1"
         self.assertNotEqual(self.run_check("fuzz", "--", "fuzz", "fuzz_codec").returncode, 0)
         self.env.pop("RP_TEST_FUZZ_MISSING")
+
+    def test_v150_three_digit_msrv_and_explicit_deny_config(self):
+        self.plan["toolchain"] = "1.100.1"
+        self.plan["msrv"] = "1.100"
+        self.env["FAKE_RELEASE"] = "1.100.0"
+        res_ok = self.run_check("msrv")
+        self.assertEqual(res_ok.returncode, 0, res_ok.stderr)
+        self.assertIn(["rustc", "+1.100.0", "-vV"], self.calls)
+        self.assertTrue(any(c[:3] == ["cargo", "+1.100.0", "check"] for c in self.calls))
+
+        for bad_rel in ("1.100.1", "1.100.10"):
+            self.env["FAKE_RELEASE"] = bad_rel
+            res_bad = self.run_check("msrv")
+            self.assertNotEqual(res_bad.returncode, 0, bad_rel)
+            self.assertFalse(any(c[0] == "cargo" for c in self.calls))
+        self.env.pop("FAKE_RELEASE")
+
+        (self.tmp / "deny.toml").write_text('[advisories]\nyanked = "deny"\n')
+        res_deny = self.run_check("deny")
+        self.assertEqual(res_deny.returncode, 0, res_deny.stderr)
+        deny_cmd = next(c for c in self.calls if c[:2] == ["cargo", "deny"] and "check" in c)
+        self.assertEqual(deny_cmd[-2], "--config")
+        self.assertEqual(os.path.realpath(deny_cmd[-1]), os.path.realpath(self.tmp / "deny.toml"))
+
+        # cargo-deny 0.20+ places --config before `check`
+        self.env["FAKE_DENY_V20"] = "1"
+        res_deny_v20 = self.run_check("deny")
+        self.env.pop("FAKE_DENY_V20")
+        self.assertEqual(res_deny_v20.returncode, 0, res_deny_v20.stderr)
+        deny_cmd_v20 = next(c for c in self.calls if c[:2] == ["cargo", "deny"] and "check" in c)
+        self.assertEqual(deny_cmd_v20[:3], ["cargo", "deny", "--config"])
+        self.assertEqual(os.path.realpath(deny_cmd_v20[3]), os.path.realpath(self.tmp / "deny.toml"))
+        self.assertEqual(deny_cmd_v20[-1], "check")
+
+        # H06a: non-feature flags like --no-run or -E must be rejected in test, doc, and msrv
+        for step, bad_arg in (("test", "--no-run"), ("test", "-E"), ("doc", "--manifest-path=/etc/Cargo.toml"), ("msrv", "--lib")):
+            with self.subTest(step=step, bad_arg=bad_arg):
+                res_extra = self.run_check(step, "--", bad_arg)
+                self.assertNotEqual(res_extra.returncode, 0, res_extra.stdout + res_extra.stderr)
+                self.assertFalse(any(c[0] == "cargo" for c in self.calls), self.calls)
+
+
+    MIRI_FLOOR = "nightly-2026-09-22"
+
+    def _miri_run(self, profile_nightly, env_nightly=None, miri_args="-p core"):
+        self.plan["nightly"] = profile_nightly
+        self.plan["miri_args"] = miri_args
+        self.env.pop("NIGHTLY", None)
+        if env_nightly is not None:
+            self.env["NIGHTLY"] = env_nightly
+        return self.run_check("miri")
+
+    def test_b2_miri_rejects_bad_nightly_before_any_toolchain_use(self):
+        good = "nightly-2026-10-01"
+        cases = [
+            ("stale env override", good, "nightly-2026-09-21"),
+            ("unadopted stale profile with miri_args", "nightly-2026-01-01", None),
+            ("feb 29 in a non-leap year", "nightly-2026-02-29", None),
+            ("apr 31", "nightly-2026-04-31", None),
+            ("month 13", "nightly-2026-13-01", None),
+            ("day 00", "nightly-2026-00-10", None),
+            ("unpadded month", "nightly-2026-9-22", None),
+            ("bare nightly", "nightly", None),
+            ("env option-like value", good, "--help"),
+            ("env trailing newline", good, good + "\n"),
+            ("env trailing space", good, good + " "),
+            ("profile trailing space", good + " ", None),
+            ("century non-leap year", "nightly-2100-02-29", None),
+        ]
+        for label, profile_nightly, env_nightly in cases:
+            with self.subTest(label):
+                res = self._miri_run(profile_nightly, env_nightly)
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("on or after " + self.MIRI_FLOOR, res.stderr)
+                self.assertFalse(any(c[0] == "rustc" for c in self.calls), self.calls)
+                self.assertFalse(any(c[0] == "cargo" and "miri" in c for c in self.calls), self.calls)
+
+    def test_b2_miri_accepts_floor_leap_and_later_nightlies(self):
+        for value in (self.MIRI_FLOOR, "nightly-2028-02-29", "nightly-2027-01-01"):
+            with self.subTest(value):
+                res = self._miri_run(value)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(["rustc", "+" + value, "-vV"], self.calls)
+                self.assertIn(["cargo", "+" + value, "miri", "setup"], self.calls)
+                self.assertTrue(any(c[:4] == ["cargo", "+" + value, "miri", "test"] for c in self.calls), self.calls)
+
+    def test_b2_miri_env_nightly_overrides_profile_when_both_valid(self):
+        profile_value, env_value = "nightly-2026-10-01", "nightly-2027-03-05"
+        res = self._miri_run(profile_value, env_value)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(["cargo", "+" + env_value, "miri", "setup"], self.calls)
+        self.assertTrue(any(c[:4] == ["cargo", "+" + env_value, "miri", "test"] for c in self.calls), self.calls)
+        self.assertFalse(any("+" + profile_value in c for c in self.calls), self.calls)
+
+    def test_b2_miri_without_packages_ignores_stale_nightly(self):
+        res = self._miri_run("nightly-2026-01-01", miri_args="")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Miri has nothing to run", res.stderr)
+        self.assertFalse(any(c[0] == "rustc" for c in self.calls), self.calls)
+        self.assertFalse(any(c[0] == "cargo" and "miri" in c for c in self.calls), self.calls)
+
+    def test_b2_miri_floor_constant_matches_policy(self):
+        import importlib.util
+        import re
+        text = (KIT / "tools/check.sh").read_text()
+        match = re.search(r'^readonly MIRI_MIN_NIGHTLY="([^"]+)"', text, re.MULTILINE)
+        self.assertIsNotNone(match, "readonly MIRI_MIN_NIGHTLY not found in tools/check.sh")
+        spec = importlib.util.spec_from_file_location("rp_policy_b2", KIT / "tools/policy.py")
+        policy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(policy)
+        self.assertEqual(match.group(1), policy.MIRI_MIN_NIGHTLY)
 
 
 if __name__ == "__main__":

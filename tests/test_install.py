@@ -1,7 +1,9 @@
 """Installer regressions against real local git repositories and cargo metadata (no network)."""
+import importlib.util
 import json
 import os
 import pathlib
+import re
 import shutil
 import stat
 import subprocess
@@ -9,6 +11,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+import unittest.mock
 
 KIT = pathlib.Path(__file__).resolve().parents[1]
 INSTALL = KIT / "scripts/install.py"
@@ -462,6 +465,260 @@ class Install(unittest.TestCase):
             capture_output=True, text=True,
         )
         self.assertNotEqual(bad_sym.returncode, 0)
+
+    def test_v150_three_digit_minor_stable_and_msrv_validation(self):
+        res_bad = self.install("--stable", "1.99.0", "--msrv", "1.100")
+        self.assertNotEqual(res_bad.returncode, 0, res_bad.stdout + res_bad.stderr)
+        self.assertFalse((self.repo / "rust-policy.toml").exists())
+
+        res_ok = self.install("--stable", "1.100.1", "--msrv", "1.100")
+        self.assertEqual(res_ok.returncode, 0, res_ok.stdout + res_ok.stderr)
+        prof = tomllib.loads((self.repo / "rust-policy.toml").read_text())
+        self.assertEqual(prof["toolchain"]["stable"], "1.100.1")
+        self.assertEqual(prof["toolchain"]["msrv"], "1.100")
+        tc = tomllib.loads((self.repo / "rust-toolchain.toml").read_text())
+        self.assertEqual(tc["toolchain"]["channel"], "1.100.1")
+
+
+    def set_manifest(self, text):
+        (self.repo / "Cargo.toml").write_text(text)
+        self.run_cmd("git", "add", "-A")
+        self.run_cmd("git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "manifest")
+
+    def profile_edition_msrv(self):
+        text = (self.repo / "rust-policy.toml").read_text()
+        edition = re.search(r'^\s*edition\s*=\s*"([^"]+)"', text, re.M)
+        msrv = tomllib.loads(text)["toolchain"]["msrv"]
+        return (edition.group(1) if edition else None), msrv
+
+    def test_b6_edit_sources_uses_normalized_profile_paths_end_to_end(self):
+        (self.repo / "src/main.rs").unlink()
+        (self.repo / "src/lib.rs").write_text("pub fn root_lib() {}\n")
+        (self.repo / "Cargo.toml").write_text(
+            '[package]\nname = "installer-proof"\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.85"\n\n'
+            '[workspace]\nmembers = [".", "crates/ffi"]\n'
+        )
+        ffi = self.repo / "crates/ffi"
+        (ffi / "src").mkdir(parents=True)
+        (ffi / "Cargo.toml").write_text(
+            '[package]\nname = "ffi"\nversion = "0.1.0"\nedition = "2024"\nrust-version = "1.85"\n'
+        )
+        ffi_src = ffi / "src/lib.rs"
+        ffi_orig = "pub unsafe fn raw() {}\n"
+        ffi_src.write_text(ffi_orig)
+        (self.repo / "rust-policy.toml").write_text(
+            'schema = 1\n'
+            '[policy]\nowners = ["@org/core"]\n'
+            '[adoption]\nci = "standalone"\nagents = "external"\nchecks = ["fmt", "clippy"]\n'
+            '[toolchain]\nstable = "1.100.1"\nmsrv = "1.85"\nedition = "2024"\nnightly = "nightly-2026-10-01"\n'
+            '[crates]\nlibraries = ["./"]\nunsafe_allowed = ["crates/ffi/"]\n'
+            '[[feature_sets]]\nid = "default"\nargs = ""\n'
+        )
+        self.run_cmd("cargo", "generate-lockfile", "--offline")
+        res = self.install("--mode", "minimal", "--edit-sources")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(ffi_src.read_text(), ffi_orig)
+        self.assertIn("#![warn(missing_docs)]", (self.repo / "src/lib.rs").read_text())
+
+    def test_b7_package_values_beat_workspace_package(self):
+        self.set_manifest('''[workspace.package]
+edition = "2021"
+rust-version = "1.80"
+
+[package]
+name = "installer-proof"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+''')
+        res = self.install()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.profile_edition_msrv(), ("2024", "1.85"))
+
+    def test_b7_inherited_edition_uses_workspace_package(self):
+        self.set_manifest('''[workspace.package]
+edition = "2021"
+
+[package]
+name = "installer-proof"
+version = "0.1.0"
+edition = { workspace = true }
+rust-version = "1.85"
+''')
+        res = self.install()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.profile_edition_msrv(), ("2021", "1.85"))
+
+    def test_b7_package_rust_version_beats_workspace_package(self):
+        self.set_manifest('''[workspace.package]
+rust-version = "1.85"
+
+[package]
+name = "installer-proof"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+''')
+        res = self.install()
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.profile_edition_msrv(), ("2021", "1.80"))
+
+    def test_b7_cli_values_win_over_manifests(self):
+        self.set_manifest('''[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+
+[package]
+name = "installer-proof"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+''')
+        res = self.install("--edition", "2021", "--msrv", "1.90")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(self.profile_edition_msrv(), ("2021", "1.90"))
+
+    def test_b7_missing_package_edition_names_2015_default(self):
+        self.set_manifest('''[workspace.package]
+edition = "2021"
+
+[package]
+name = "installer-proof"
+version = "0.1.0"
+rust-version = "1.85"
+''')
+        res = self.install()
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("Cargo default 2015", res.stdout + res.stderr)
+        self.assertFalse((self.repo / "rust-policy.toml").exists())
+
+    def test_b7_integer_edition_exits_without_fallback(self):
+        self.set_manifest('''[workspace.package]
+edition = "2021"
+
+[package]
+name = "installer-proof"
+version = "0.1.0"
+edition = 2024
+rust-version = "1.85"
+''')
+        res = self.install()
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertFalse((self.repo / "rust-policy.toml").exists())
+
+
+def load_install_module():
+    spec = importlib.util.spec_from_file_location("rp_install_under_test", INSTALL)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class RootManifestValue(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_install_module()
+
+    def value(self, text, key):
+        return self.mod.root_manifest_value(tomllib.loads(text), key)
+
+    def test_package_string_beats_workspace_package(self):
+        text = '[workspace.package]\nedition = "2021"\n[package]\nedition = "2024"\nrust-version = "1.85"\n'
+        self.assertEqual(self.value(text, "edition"), "2024")
+        self.assertEqual(self.value(text, "rust-version"), "1.85")
+
+    def test_workspace_inheritance(self):
+        text = '[workspace.package]\nedition = "2021"\n[package]\nedition = { workspace = true }\n'
+        self.assertEqual(self.value(text, "edition"), "2021")
+
+    def test_package_rust_version_beats_workspace(self):
+        text = '[workspace.package]\nrust-version = "1.85"\n[package]\nrust-version = "1.80"\n'
+        self.assertEqual(self.value(text, "rust-version"), "1.80")
+
+    def test_virtual_workspace_uses_workspace_package(self):
+        text = '[workspace]\nmembers = ["a"]\n[workspace.package]\nedition = "2021"\nrust-version = "1.85"\n'
+        self.assertEqual(self.value(text, "edition"), "2021")
+        self.assertEqual(self.value(text, "rust-version"), "1.85")
+
+    def test_inherited_key_missing_from_workspace_is_none(self):
+        text = '[workspace.package]\n[package]\nedition = { workspace = true }\n'
+        self.assertIsNone(self.value(text, "edition"))
+
+    def test_missing_package_edition_is_cargo_default_2015(self):
+        text = '[workspace.package]\nedition = "2021"\n[package]\nname = "x"\n'
+        self.assertEqual(self.value(text, "edition"), "2015")
+
+    def test_invalid_types_are_returned_for_the_caller_to_reject(self):
+        self.assertEqual(self.value('[workspace.package]\nedition = "2021"\n[package]\nedition = 2024\n', "edition"), 2024)
+        value = self.value('[workspace.package]\nedition = "2021"\n[package]\nedition = { workspace = false }\n', "edition")
+        self.assertNotIsInstance(value, str)
+
+
+class FakeRepo:
+    def __init__(self, root):
+        self.root = root
+        self.writes = {}
+
+    def read(self, rel):
+        p = self.root / rel
+        return p.read_text(encoding="utf-8") if p.is_file() else None
+
+    def write(self, rel, text, why):
+        self.writes[rel] = text
+
+
+class SourceEditsNormalizedPlan(unittest.TestCase):
+    FFI = "#![deny(unsafe_code)]\npub fn ffi() {}\n"
+    LIB = "pub fn lib() {}\n"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_install_module()
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="rp-srcedits-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = pathlib.Path(self.tmp.name)
+
+    def run_edits(self, plan, edit=False, prefix="", ws_dir="."):
+        base = self.root / prefix if prefix else self.root
+        members = {}
+        for name, text in (("crates/ffi", self.FFI), ("crates/lib", self.LIB)):
+            src = base / name / "src/lib.rs"
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_text(text, encoding="utf-8")
+            members[name] = {"targets": [{"kind": ["lib"], "src_path": str(src)}]}
+        repo = FakeRepo(self.root)
+        with unittest.mock.patch.object(self.mod, "members", return_value=members), \
+                unittest.mock.patch.object(self.mod, "manifest_forbids_unsafe", return_value=False):
+            todo = self.mod.source_edits(repo, {}, plan, edit, ws_dir=ws_dir)
+        return todo, repo, base
+
+    def ffi_forbid_proposed(self, todo):
+        return any("crates/ffi/src/lib.rs" in t and "forbid(unsafe_code)" in t for t in todo)
+
+    def test_unsafe_allowed_crate_gets_no_forbid(self):
+        todo, repo, base = self.run_edits({"unsafe_allowed": ["crates/ffi"], "libraries": []})
+        self.assertFalse(self.ffi_forbid_proposed(todo), todo)
+        todo, repo, base = self.run_edits({"unsafe_allowed": ["crates/ffi"], "libraries": []}, edit=True)
+        self.assertNotIn("crates/ffi/src/lib.rs", repo.writes)
+        self.assertEqual((base / "crates/ffi/src/lib.rs").read_text(encoding="utf-8"), self.FFI)
+
+    def test_unsafe_allowed_crate_gets_no_forbid_in_nested_workspace(self):
+        todo, repo, base = self.run_edits({"unsafe_allowed": ["crates/ffi"], "libraries": []}, prefix="ws", ws_dir="ws")
+        self.assertFalse(self.ffi_forbid_proposed(todo), todo)
+        todo, repo, base = self.run_edits({"unsafe_allowed": ["crates/ffi"], "libraries": []}, edit=True, prefix="ws", ws_dir="ws")
+        self.assertEqual(repo.writes.get("ws/crates/ffi/src/lib.rs"), None)
+        self.assertEqual((base / "crates/ffi/src/lib.rs").read_text(encoding="utf-8"), self.FFI)
+
+    def test_listed_library_gets_missing_docs_proposal(self):
+        todo, _, _ = self.run_edits({"unsafe_allowed": [], "libraries": ["crates/lib"]})
+        self.assertTrue(any("crates/lib/src/lib.rs" in t and "warn(missing_docs)" in t for t in todo), todo)
+
+    def test_unlisted_crate_still_gets_forbid_and_unlisted_library_no_docs(self):
+        todo, _, _ = self.run_edits({"unsafe_allowed": [], "libraries": []})
+        self.assertTrue(self.ffi_forbid_proposed(todo), todo)
+        self.assertFalse(any("missing_docs" in t for t in todo), todo)
 
 
 if __name__ == "__main__":
