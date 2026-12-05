@@ -13,10 +13,12 @@ Commands:
                     --update lowers counts, --init records today's counts for new entries
 """
 import datetime
+import fnmatch
 import hashlib
 import json
 import os
 import pathlib
+import posixpath
 import re
 import subprocess
 import sys
@@ -45,13 +47,6 @@ VERSION3 = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)", re.ASCI
 VERSION2 = re.compile(r"(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:\.(?:0|[1-9]\d*))?", re.ASCII)
 NIGHTLY = re.compile(r"nightly-\d{4}-\d{2}-\d{2}", re.ASCII)
 MIRI_MIN_NIGHTLY = "nightly-2026-09-22"  # Miri PR #5337 stopped persisting arbitrary env vars into target/ caches
-YAML_FLOAT_RUST_VERSION = re.compile(
-    r"""(?i)(?:^[ \t]*(?:-[ \t]+)?|[{,][ \t]*)(?:['"]?(?:toolchain|rust|rust-version|msrv|RUSTUP_TOOLCHAIN|MSRV)['"]?)[ \t]*:[ \t]*(?:1\.\d+(?:[ \t]*(?=[},]|$))|\[[^\]]*[\[,][ \t]*1\.\d+[ \t]*(?=[,\]])[^\]]*\])"""
-)
-YAML_VERSION_KEY = re.compile(
-    r"""(?i)^[ \t]*(?:-[ \t]+)?['"]?(?:toolchain|rust|rust-version|msrv|RUSTUP_TOOLCHAIN|MSRV)['"]?[ \t]*:[ \t]*$"""
-)
-YAML_LIST_FLOAT_VERSION = re.compile(r"^[ \t]*-[ \t]+1\.\d+[ \t]*$")
 REL_PATH = re.compile(r"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*")
 OWNER = re.compile(r"@[\w.-]+(/[\w.-]+)?")
 EXC_ID = re.compile(r"EXC-\d{4}")
@@ -142,6 +137,15 @@ def git(*args):
 def tracked(*patterns):
     out = git("ls-files", "-z", "--", *patterns)
     return [f for f in (out or "").split("\0") if f]
+
+
+def _glob_parts(pat, path):
+    """Component-wise glob match; '**' spans zero or more path components."""
+    if not pat:
+        return not path
+    if pat[0] == "**":
+        return any(_glob_parts(pat[1:], path[k:]) for k in range(len(path) + 1))
+    return bool(path) and fnmatch.fnmatchcase(path[0], pat[0]) and _glob_parts(pat[1:], path[1:])
 
 
 def version_tuple(v):
@@ -658,11 +662,49 @@ def cmd_verify():
 CHAR_LIT = re.compile(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F]{1,6}\}|.)|[^\\'\n])'")
 RAW_STR = re.compile(r'(?:b|c)?r(#*)"')
 
+# Pattern_White_Space as rustc_lexer defines it (NOT str.isspace()).
+RUST_WS = " \t\n\r\x0b\x0c\x85\u200e\u200f\u2028\u2029"
+
+
+def shebang_span(src):
+    """(start, end) of a shebang line at the start of the file, or None. `end` excludes the newline.
+    Mirrors rustc_lexer::strip_shebang: `#!` is an inner attribute when the next token is `[`."""
+    s = 1 if src.startswith("\ufeff") else 0
+    if not src.startswith("#!", s):
+        return None
+    k, n = s + 2, len(src)
+    while k < n:
+        if src[k] in RUST_WS:
+            k += 1
+        elif src.startswith("//", k) and not re.match(r"//(?:!|/(?!/))", src[k:k + 4]):
+            j = src.find("\n", k)
+            k = n if j < 0 else j
+        elif src.startswith("/*", k) and not re.match(r"/\*(?:!|\*(?![*/]))", src[k:k + 4]):
+            depth, k = 1, k + 2
+            while k < n and depth:
+                if src.startswith("/*", k):
+                    depth, k = depth + 1, k + 2
+                elif src.startswith("*/", k):
+                    depth, k = depth - 1, k + 2
+                else:
+                    k += 1
+        else:
+            break
+    if k < n and src[k] == "[":
+        return None
+    j = src.find("\n", s)
+    return s, (n if j < 0 else j)
+
 
 def lex(src):
     """Returns (code, bare): comments become spaces in both; string and char literal contents stay in
     `code` and become spaces in `bare`. Both keep the length and line breaks of `src`."""
     code, bare, i, n = [], [], 0, len(src)
+    sb = shebang_span(src)
+    if sb:   # blank the shebang line first so a quote or `/*` in it cannot open a string or comment
+        pre = src[:sb[0]] + " " * (sb[1] - sb[0])
+        code.append(pre), bare.append(pre)
+        i = sb[1]
 
     def blank(s):
         return re.sub(r"[^\n]", " ", s)
@@ -737,6 +779,28 @@ IGNORE = re.compile(r"(?:^#\s*\[\s*(?:r#)?ignore\b|\bcfg_attr\s*\(.*?,\s*(?:r#)?
 TEST_MOD_OPEN = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\][^;{}]*?\bmod\s+(?:r#)?\w+\s*\{\s*$", re.S)
 MOD_ITEM = re.compile(r"\s*(pub(\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*([;{])")
 TEST_MOD_DECL = re.compile(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]\s*(?:#\s*\[[^\]]*\]\s*)*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*;")
+
+
+INNER_PREFIX = re.compile(r"\s*(?:#\s*!\s*\[[^\]]*\]\s*)*", re.S)
+
+
+def in_cfg_test_scope(bare, start, inner):
+    """True if the attribute at `start` lies inside a `#[cfg(test)] mod x { ... }` at any depth."""
+    bal, first = 0, True
+    for idx in range(start - 1, -1, -1):
+        ch = bare[idx]
+        if ch == "}":
+            bal += 1
+        elif ch == "{":
+            if bal:
+                bal -= 1
+                continue
+            if first and inner and not INNER_PREFIX.fullmatch(bare, idx + 1, start):
+                return False   # an inner attribute not at the start of its block: conservative
+            first = False
+            if TEST_MOD_OPEN.search(bare[max(0, idx - 400):idx + 1]):
+                return True
+    return False
 
 
 def attributes(code, bare):
@@ -1129,24 +1193,78 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
     if meta and isinstance(root_manifest, dict):
         ws_lints = (root_manifest.get("workspace") or {}).get("lints") or {}
         old_member_by_name = None
+        renames = {}
+        rn_parts = (git("diff", "-z", "--name-status", "-M", "--diff-filter=R", base, "--") or "").split("\0")
+        rk = 0
+        while rk + 2 < len(rn_parts):
+            if rn_parts[rk].startswith("R"):
+                rn_old, rn_new = rn_parts[rk + 1], rn_parts[rk + 2]
+                if all(x == "Cargo.toml" or x.endswith("/Cargo.toml") for x in (rn_old, rn_new)):
+                    renames[rn_new] = rn_old
+                rk += 3
+            else:
+                rk += 1
+
+        def base_member_manifests():
+            """Manifest paths that were real workspace members (or the root package) at base."""
+            raw_ws = git("show", f"{base}:{old_ws_cargo}")
+            try:
+                wm = tomllib.loads(raw_ws) if raw_ws else {}
+            except tomllib.TOMLDecodeError:
+                wm = {}
+            found = set()
+            if isinstance(wm.get("package"), dict):
+                found.add(old_ws_cargo)
+            wsd = wm.get("workspace")
+            if not isinstance(wsd, dict):
+                return found
+            ws_base = old_ws_dir or "."
+
+            def norm(e):
+                if not isinstance(e, str):
+                    return None
+                return posixpath.normpath(posixpath.join(ws_base, e)).rstrip("/")
+
+            def split(s):
+                return [] if s == "." else s.split("/")
+
+            raw_members = wsd.get("members")
+            raw_exclude = wsd.get("exclude")
+            pats = [n for n in map(norm, raw_members if isinstance(raw_members, list) else []) if n]
+            excl = [n for n in map(norm, raw_exclude if isinstance(raw_exclude, list) else []) if n]
+            literal = {n for n in pats if not any(c in n for c in "*?[")}
+            for f in (git("ls-tree", "-r", "-z", "--name-only", base) or "").split("\0"):
+                if not (f == "Cargo.toml" or f.endswith("/Cargo.toml")):
+                    continue
+                d = posixpath.dirname(f) or "."
+                if not any(_glob_parts(split(x), split(d)) for x in pats):
+                    continue
+                if d not in literal and any(d == x or d.startswith(x + "/") for x in excl):
+                    continue
+                found.add(f)
+            return found
+
         def load_old_members():
             nonlocal old_member_by_name
             if old_member_by_name is not None:
                 return old_member_by_name
             old_member_by_name = {}
-            old_files = git("ls-tree", "-r", "--name-only", base) or ""
-            for f in old_files.splitlines():
-                if f == "Cargo.toml" or f.endswith("/Cargo.toml"):
-                    raw_oc = git("show", f"{base}:{f}")
-                    if not raw_oc:
-                        continue
-                    try:
-                        om = tomllib.loads(raw_oc)
-                    except tomllib.TOMLDecodeError:
-                        continue
-                    pname = (om.get("package") or {}).get("name") if isinstance(om.get("package"), dict) else None
-                    if isinstance(pname, str):
-                        old_member_by_name[pname] = om
+            cur_paths = {rel(cp["manifest_path"]) for cp in members(meta).values()}
+            by_name = {}
+            for f in sorted(base_member_manifests() - cur_paths):
+                raw_oc = git("show", f"{base}:{f}")
+                if not raw_oc:
+                    continue
+                try:
+                    om = tomllib.loads(raw_oc)
+                except tomllib.TOMLDecodeError:
+                    continue
+                pname = (om.get("package") or {}).get("name") if isinstance(om.get("package"), dict) else None
+                if isinstance(pname, str):
+                    by_name.setdefault(pname, []).append(om)
+            for pname, oms in by_name.items():
+                if len(oms) == 1:
+                    old_member_by_name[pname] = oms[0]
             return old_member_by_name
         for mpath, p in sorted(members(meta).items()):
             mwhere = rel(p["manifest_path"])
@@ -1154,6 +1272,8 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
                 continue
             old_mm = None
             old_mc = git("show", f"{base}:{mwhere}")
+            if not old_mc and mwhere in renames:
+                old_mc = git("show", f"{base}:{renames[mwhere]}")
             if old_mc:
                 try:
                     old_mm = tomllib.loads(old_mc)
@@ -1849,7 +1969,7 @@ def check_suppressions(r, entries, meta, check_lints=True, check_ignores=True):
     tests = test_files(meta) if meta else set()
     files = tracked("*.rs")
     cfg_test_cands, prod_mod_cands = set(), set()
-    mod_decl_rx = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
+    mod_decl_rx = re.compile(r"\b(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+(?:r#)?(\w+)\s*;")
     for f in files:   # files declared ONLY as `#[cfg(test)] mod name;` are test code too
         try:
             code, bare = lex((ROOT / f).read_text(encoding="utf-8"))
@@ -1916,25 +2036,7 @@ def check_suppressions(r, entries, meta, check_lints=True, check_ignores=True):
             groups = [n for n in names if n in GROUP_LINTS]
             wide = False
             if inner:
-                in_test_mod = False
-                if not is_test:
-                    # Locate the actual enclosing `{` (tracking balanced `{}` backward) so a sibling
-                    # `#[cfg(test)] mod t {}` before `pub mod prod { #![allow(...)] }` cannot spoof it.
-                    bal, open_pos = 0, -1
-                    for idx in range(start - 1, -1, -1):
-                        ch = bare[idx]
-                        if ch == "}":
-                            bal += 1
-                        elif ch == "{":
-                            if bal == 0:
-                                open_pos = idx
-                                break
-                            bal -= 1
-                    if open_pos >= 0:
-                        head = bare[max(0, open_pos - 400):open_pos + 1]
-                        between = bare[open_pos + 1:start]
-                        if TEST_MOD_OPEN.search(head) and re.fullmatch(r"\s*(?:#\s*!\s*\[[^\]]*\]\s*)*", between, re.S):
-                            in_test_mod = True
+                in_test_mod = not is_test and in_cfg_test_scope(bare, start, True)
                 wide = skip or (not is_test and not in_test_mod)
             else:
                 pos, k2 = end, k + 1   # outer attribute: find the item it decorates
@@ -1947,7 +2049,8 @@ def check_suppressions(r, entries, meta, check_lints=True, check_ignores=True):
                     group.append(bare[attrs[j][1]:attrs[j][2]])
                     j -= 1
                 wide = bool(MOD_ITEM.match(bare, pos)) and (skip or (not is_test and
-                    not any(re.search(r"cfg\s*\(\s*test\s*\)", g) for g in group)))
+                    not any(re.search(r"cfg\s*\(\s*test\s*\)", g) for g in group)
+                    and not in_cfg_test_scope(bare, start, False)))
             if wide or groups:
                 cite_ok(r, "P09", where, text, entries, "lint", f, names if wide else groups)
 
@@ -2187,6 +2290,100 @@ def strip_yaml_comment(line):
     return line
 
 
+def yaml_flow_split(buf, start):
+    """buf[start] is '[' or '{'. Return (status, items, end): status 'ok' | 'open' | 'bad';
+    items = [(text, offset_in_buf)] stripped top-level entries (empty ones dropped); end = index after the closer."""
+    pairs = {"[": "]", "{": "}"}
+    stack, items, q = [buf[start]], [], None
+    seg, i, n = start + 1, start + 1, len(buf)
+
+    def add(a, b):
+        raw = buf[a:b]
+        if raw.strip():
+            items.append((raw.strip(), a + len(raw) - len(raw.lstrip())))
+
+    while i < n:
+        ch = buf[i]
+        if q is None:
+            if ch in ("'", '"') and (buf[i - 1].isspace() or buf[i - 1] in "[{,:"):
+                q = ch
+            elif ch in pairs:
+                stack.append(ch)
+            elif ch in "]}":
+                if pairs[stack[-1]] != ch:
+                    return "bad", items, i
+                stack.pop()
+                if not stack:
+                    add(seg, i)
+                    return "ok", items, i + 1
+            elif ch == "," and len(stack) == 1:
+                add(seg, i)
+                seg = i + 1
+        elif q == "'":
+            if ch == "'":
+                if i + 1 < n and buf[i + 1] == "'":
+                    i += 1
+                else:
+                    q = None
+        elif ch == "\\" and i + 1 < n:
+            i += 1
+        elif ch == '"':
+            q = None
+        i += 1
+    return "open", items, n
+
+
+def flow_kv(item):
+    """First depth-0, unquoted ':' followed by whitespace/end or right after a closing quote.
+    Returns (key, value, value_offset_in_item); without such ':' returns (item.strip(), "", len(item))."""
+    q, depth, i, n = None, 0, 0, len(item)
+    while i < n:
+        ch = item[i]
+        if q is None:
+            if ch in ("'", '"') and (i == 0 or item[i - 1].isspace() or item[i - 1] in "[{,:"):
+                q = ch
+            elif ch in "[{":
+                depth += 1
+            elif ch in "]}":
+                depth -= 1
+            elif ch == ":" and depth == 0 and (
+                    i + 1 == n or item[i + 1].isspace() or (i > 0 and item[i - 1] in "'\"")):
+                val = item[i + 1:]
+                return item[:i].strip(), val.strip(), i + 1 + len(val) - len(val.lstrip())
+        elif q == "'":
+            if ch == "'":
+                if i + 1 < n and item[i + 1] == "'":
+                    i += 1
+                else:
+                    q = None
+        elif ch == "\\" and i + 1 < n:
+            i += 1
+        elif ch == '"':
+            q = None
+        i += 1
+    return item.strip(), "", n
+
+
+def flow_key(item):
+    return flow_kv(item)[0]
+
+
+def flow_value(item):
+    return flow_kv(item)[1]
+
+
+def collect_flow(lines, i, col):
+    """Collect a flow collection starting at lines[i][col:], joining continuation lines with newlines.
+    Returns (status, items, i_end, end_idx, buf)."""
+    buf = lines[i][col:]
+    status, items, end = yaml_flow_split(buf, 0)
+    while status == "open" and i + 1 < len(lines):
+        i += 1
+        buf += "\n" + lines[i]
+        status, items, end = yaml_flow_split(buf, 0)
+    return status, items, i, end, buf
+
+
 def workflow_triggers(text):
     """Extract top-level GitHub Actions `on:` trigger names structurally without third-party YAML parsers.
     Returns (triggers, unsupported_on_forms) so callers fail closed on YAML aliases or escaped trigger scalars."""
@@ -2226,6 +2423,12 @@ def workflow_triggers(text):
             tok = re.sub(r"^(?:&\S+|!\S+)\s*", "", tok)
         if not tok:
             return
+        if "\n" in tok:
+            unsupported.add(f"multiline quoted scalar `{tok}` under `on:`")
+            return
+        if re.match(r"^\?(\s|$)", tok):
+            unsupported.add(f"explicit key `{tok}` under `on:`")
+            return
         if tok.startswith("*"):
             unsupported.add(f"YAML alias `{tok}` under `on:`")
             return
@@ -2238,6 +2441,18 @@ def workflow_triggers(text):
         t = tok.strip("'\"")
         if t:
             triggers.add(t)
+
+    def record_flow(i0, col, opener, record=True):
+        status, items, i_end, end_idx, buf = collect_flow(lines, i0, col)
+        if status != "ok":
+            unsupported.add("unterminated or unbalanced flow collection under `on:`")
+        else:
+            if buf[end_idx:].strip():
+                unsupported.add("unexpected text after flow collection under `on:`")
+            if record:
+                for item_text, _off in items:
+                    record_trigger(flow_key(item_text) if opener == "{" else item_text)
+        return i_end
 
     i, n = 0, len(lines)
     while i < n:
@@ -2254,20 +2469,9 @@ def workflow_triggers(text):
             rest = re.sub(r"^(?:&\S+|!\S+)\s*", "", rest)
         if rest:
             if rest.startswith(("[", "{")):
-                open_ch, close_ch = rest[0], "]" if rest[0] == "[" else "}"
-                buf, depth = rest, rest.count(open_ch) - rest.count(close_ch)
-                while depth > 0 and i + 1 < n:
-                    i += 1
-                    buf += " " + lines[i].strip()
-                    depth += lines[i].count(open_ch) - lines[i].count(close_ch)
-                inner = buf.strip()
-                if inner.startswith(open_ch) and inner.endswith(close_ch):
-                    inner = inner[1:-1]
-                for item in inner.split(","):
-                    part = item.split(":", 1)[0] if open_ch == "{" else item
-                    record_trigger(part)
-            else:
-                record_trigger(rest)
+                i = record_flow(i, len(line) - len(rest), rest[0]) + 1
+                continue
+            record_trigger(rest)
             i += 1
             continue
         i += 1
@@ -2286,15 +2490,176 @@ def workflow_triggers(text):
                 child_indent = indent
             if indent == child_indent:
                 if body.startswith(("[", "{")):
-                    unsupported.add(f"flow collection under `on:`")
-                elif body.startswith("-"):
+                    i = record_flow(i, indent, body[0]) + 1
+                    continue
+                if body.startswith("-"):
                     record_trigger(body[1:])
                 elif ":" in body:
                     record_trigger(body.split(":", 1)[0])
+                    val = body.split(":", 1)[1].strip()
+                    while re.match(r"^(?:&\S+|!\S+)", val):
+                        val = re.sub(r"^(?:&\S+|!\S+)\s*", "", val)
+                    if val.startswith(("[", "{")):
+                        i = record_flow(i, len(cur) - len(val), val[0], False) + 1
+                        continue
                 elif body[0] in ("'", '"') or "\\" in body:
                     unsupported.add(f"multiline or quoted scalar `{body}` under `on:`")
             i += 1
     return triggers, unsupported
+
+
+YAML_VERSION_KEYS = frozenset(("toolchain", "rust", "rust-version", "msrv", "rustup_toolchain"))
+YAML_PROP = re.compile(r"(?:&[^\s,\[\]{}]+|!<[^>\s]*>|![^\s,\[\]{}]*)(?:\s+|$)")
+YAML_BLOCK_HDR = re.compile(r"[|>](?:[1-9][+-]?|[+-][1-9]?)?")
+YAML_FLOAT = re.compile(r"[+-]?\d[\d_]*\.\d[\d_]*")
+YAML_KEY = re.compile(r"""^(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\s'"\[{?][^:]*?))[ \t]*:(?:[ \t]+(.*)|$)""")
+YAML_DASH = re.compile(r"-(?:[ \t]+|$)")
+
+
+def _yaml_classify(v):
+    """Classify a YAML value as (kind, offset of its content after node properties)."""
+    pos = len(v) - len(v.lstrip())
+    is_str = False
+    while True:
+        m = YAML_PROP.match(v, pos)
+        if not m:
+            break
+        is_str = is_str or m.group(0).strip() in ("!!str", "!<tag:yaml.org,2002:str>")
+        pos = m.end()
+    rest = v[pos:].strip()
+    if is_str:
+        return "str", pos
+    if not rest:
+        return "empty", pos
+    if rest[0] in ("[", "{"):
+        return "flow", pos
+    if rest[0] in ("'", '"', "*"):
+        return "str", pos
+    if YAML_BLOCK_HDR.fullmatch(rest):
+        return "block", pos
+    if YAML_FLOAT.fullmatch(rest):
+        return "float", pos
+    return "plain", pos
+
+
+def yaml_unquoted_float_versions(raw):
+    """Sorted 1-based line numbers where a Rust version key holds an unquoted YAML float such as 1.100."""
+    lines = [strip_yaml_comment(ln).rstrip() for ln in raw.splitlines()]
+    flagged = set()
+
+    def unquote(k):
+        pos = 0
+        while True:
+            pm = YAML_PROP.match(k, pos)
+            if not pm:
+                break
+            pos = pm.end()
+        k = k[pos:].strip()
+        if len(k) >= 2 and k[0] == k[-1] and k[0] in ("'", '"'):
+            return k[1:-1].replace("''", "'") if k[0] == "'" else k[1:-1]
+        return k
+
+    def descend(buf, pos, ver, first):
+        if pos < len(buf) and buf[pos] in ("[", "{"):
+            status, items, _ = yaml_flow_split(buf, pos)
+            if status == "ok":
+                check_flow(buf, items, buf[pos] == "{", ver, first)
+
+    def check_flow(buf, items, is_map, ver, first):
+        for text, off in items:
+            if is_map:
+                k, val, rel = flow_kv(text)
+                kind, voff = _yaml_classify(val)
+                is_ver = unquote(k).lower() in YAML_VERSION_KEYS
+                if kind == "float" and is_ver:
+                    flagged.add(first + buf.count("\n", 0, off + rel))
+                elif kind == "flow":
+                    descend(buf, off + rel + voff, is_ver, first)
+            else:
+                kind, voff = _yaml_classify(text)
+                if kind == "float" and ver:
+                    flagged.add(first + buf.count("\n", 0, off))
+                elif kind == "flow":
+                    descend(buf, off + voff, False, first)
+
+    def value(v, col, i, ver):
+        kind, off = _yaml_classify(v)
+        if kind == "float":
+            if ver:
+                flagged.add(i + 1)
+        elif kind == "flow":
+            status, items, i_end, _, buf = collect_flow(lines, i, col + off)
+            if status == "ok":
+                check_flow(buf, items, buf[0] == "{", ver, i + 1)
+            return i_end + 1, kind
+        return i + 1, kind
+
+    scalar_kinds = ("float", "block", "plain", "str")
+    skip_col = None
+    pending = None
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        stripped = line.strip()
+        indent = len(line) - len(line.lstrip(" "))
+        if skip_col is not None:
+            if not stripped or indent > skip_col:
+                i += 1
+                continue
+            skip_col = None
+        if not stripped:
+            i += 1
+            continue
+        if stripped in ("---", "...") or stripped.startswith("%"):
+            pending = None
+            i += 1
+            continue
+        col, dash_col = indent, None
+        body = line[indent:]
+        while True:
+            dm = YAML_DASH.match(body)
+            if not dm:
+                break
+            dash_col = col
+            col += dm.end()
+            body = body[dm.end():]
+        if not body:
+            i += 1
+            continue
+        if pending is not None:
+            has_dash = dash_col is not None
+            if (indent >= pending) if has_dash else (indent > pending):
+                if not YAML_KEY.match(body):
+                    i, kind = value(body, col, i, True)
+                    if kind in scalar_kinds:
+                        skip_col = dash_col if has_dash else pending
+                    if not has_dash:
+                        pending = None
+                    continue
+            pending = None
+        m = YAML_KEY.match(body)
+        if m:
+            if m.group(1) is not None:
+                key = m.group(1)
+            elif m.group(2) is not None:
+                key = m.group(2).replace("''", "'")
+            else:
+                key = m.group(3).strip()
+            val = m.group(4) or ""
+            vcol = col + (m.start(4) if m.group(4) is not None else len(body))
+            is_ver = key.lower() in YAML_VERSION_KEYS
+            i, kind = value(val, vcol, i, is_ver)
+            if kind == "empty":
+                if is_ver:
+                    pending = col
+            elif kind in scalar_kinds:
+                skip_col = col
+        elif body[0] in ("[", "{"):
+            i, _ = value(body, col, i, False)
+        else:
+            skip_col = dash_col if dash_col is not None else indent
+            i += 1
+    return sorted(flagged)
 
 
 def check_workflows(r, entries):
@@ -2311,20 +2676,10 @@ def check_workflows(r, entries):
                 r.fail("P15", f"{f}: {form} cannot be audited statically; write plain trigger names or register a workflow exception")
         if f != CALLER and re.search(r"/\.github/workflows/rust-ci\.ya?ml@", text):
             r.fail("P15", f"{f}: only {CALLER} may call rust-ci.yml")
-        in_ver_list_indent = None
-        for lineno, line in enumerate(text.splitlines(), 1):
-            if YAML_FLOAT_RUST_VERSION.search(line):
-                r.fail("P15", f"{f}:{lineno}: unquoted two-part Rust version ({line.strip()!r}); "
-                              "quote it as a string so YAML 1.1 does not truncate versions like 1.100 to float 1.1")
-            if in_ver_list_indent is not None and line.strip():
-                cur_ind = len(line) - len(line.lstrip(" "))
-                if cur_ind < in_ver_list_indent or (cur_ind == in_ver_list_indent and not line.lstrip(" ").startswith("-")):
-                    in_ver_list_indent = None
-                elif YAML_LIST_FLOAT_VERSION.match(line):
-                    r.fail("P15", f"{f}:{lineno}: unquoted two-part Rust version ({line.strip()!r}); "
-                                  "quote it as a string so YAML 1.1 does not truncate versions like 1.100 to float 1.1")
-            if YAML_VERSION_KEY.match(line):
-                in_ver_list_indent = len(line) - len(line.lstrip(" "))
+        src = text.splitlines()
+        for lineno in yaml_unquoted_float_versions(raw):
+            r.fail("P15", f"{f}:{lineno}: unquoted two-part Rust version ({src[lineno - 1].strip()!r}); "
+                          "quote it as a string so YAML 1.1 does not truncate versions like 1.100 to float 1.1")
     text = read(CALLER)
     try:
         lock = load_toml(LOCK) or {}

@@ -77,6 +77,22 @@ cd "$ROOT/$WS_DIR"
 
 note() { printf 'rust-policy: %s\n' "$*" >&2; }
 
+readonly MIRI_MIN_NIGHTLY="nightly-2026-09-22"   # must equal policy.MIRI_MIN_NIGHTLY (tested)
+
+miri_nightly_ok() {   # $1 = toolchain name; status 0 only if well-formed, real date, >= floor
+  local y m d dim floor
+  [[ "$1" =~ ^nightly-([0123456789]{4})-([0123456789]{2})-([0123456789]{2})$ ]] || return 1
+  y=$((10#${BASH_REMATCH[1]})); m=$((10#${BASH_REMATCH[2]})); d=$((10#${BASH_REMATCH[3]}))
+  case "$m" in
+    1|3|5|7|8|10|12) dim=31 ;; 4|6|9|11) dim=30 ;;
+    2) if (( (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 )); then dim=29; else dim=28; fi ;;
+    *) return 1 ;;
+  esac
+  (( d >= 1 && d <= dim )) || return 1
+  floor="${MIRI_MIN_NIGHTLY#nightly-}"; floor="${floor//-/}"
+  (( y * 10000 + m * 100 + d >= 10#$floor ))
+}
+
 profile() { "${POLICY[@]}" get "$1"; }
 
 # fmt, clippy, test and doc must run on the recorded toolchain (rust-policy.toml toolchain.stable).
@@ -340,8 +356,12 @@ run_miri() {
     note "no eligible crate is listed for Miri, so Miri has nothing to run"
     return 0
   fi
-  n="${NIGHTLY:-$(profile nightly)}" || return 1
-  if [ -z "$n" ] || ! verbose="$(rustc "+$n" -vV)" || ! grep -Eq '^release: .*nightly' <<<"$verbose"; then
+  if [ -n "${NIGHTLY:-}" ]; then n="$NIGHTLY"; else n="$(profile nightly)" || return 1; fi
+  if ! miri_nightly_ok "$n"; then
+    note "Miri requires a pinned nightly-YYYY-MM-DD on or after $MIRI_MIN_NIGHTLY (Miri cache secret-leak advisory, https://blog.rust-lang.org/2026/09/21/github-actions-leaking-secrets-when-miri-output-is-cached/); got '${n}'"
+    return 1
+  fi
+  if ! verbose="$(rustc "+$n" -vV)" || ! grep -Eq '^release: .*nightly' <<<"$verbose"; then
     note "the pinned nightly $n is not installed (rustup toolchain install $n --component miri,rust-src)"
     return 1
   fi

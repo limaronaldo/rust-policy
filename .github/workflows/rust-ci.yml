@@ -24,8 +24,8 @@ env:
   POLICY_VERSION: "1.5.0"
   POLICY_REPO: "limaronaldo/rust-policy"
   POLICY_FILE_SUMS: |
-    3981da5df1d34066646bdace9d64ccb813ee43ba41ad37cd54176b627d982952  .rust-policy/check.sh
-    9047a028e871def51dbd438366dab0659fe82d158b24e0940e3f48e83b255674  .rust-policy/policy.py
+    65f2669cdd6509e80d5b82716c4c7d54849e1f76a9f988bf897dad8533b5fdfb  .rust-policy/check.sh
+    e6b2c5ec54fbd45e9aa101c56d2db14b0849ff695745cdcd6b19b49965043a21  .rust-policy/policy.py
     6244f50b2b980e584171d72e8036cdf6c39d3366c2c253fa4a0b6919804e56fe  docs/rust-policy/guide.md
     3995cf67c5b9b34c81196fb3bfc3107c48a30a26423766bac7ba05794b2da520  .claude/agents/rust-reviewer.md
     9c2cb660d9b6220967255e54a4aba34e77e5b4fe7f87619162cc4d447a99107c  .codex/agents/rust-reviewer.toml

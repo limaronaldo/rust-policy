@@ -583,5 +583,76 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
                 self.assertFalse(any(c[0] == "cargo" for c in self.calls), self.calls)
 
 
+    MIRI_FLOOR = "nightly-2026-09-22"
+
+    def _miri_run(self, profile_nightly, env_nightly=None, miri_args="-p core"):
+        self.plan["nightly"] = profile_nightly
+        self.plan["miri_args"] = miri_args
+        self.env.pop("NIGHTLY", None)
+        if env_nightly is not None:
+            self.env["NIGHTLY"] = env_nightly
+        return self.run_check("miri")
+
+    def test_b2_miri_rejects_bad_nightly_before_any_toolchain_use(self):
+        good = "nightly-2026-10-01"
+        cases = [
+            ("stale env override", good, "nightly-2026-09-21"),
+            ("unadopted stale profile with miri_args", "nightly-2026-01-01", None),
+            ("feb 29 in a non-leap year", "nightly-2026-02-29", None),
+            ("apr 31", "nightly-2026-04-31", None),
+            ("month 13", "nightly-2026-13-01", None),
+            ("day 00", "nightly-2026-00-10", None),
+            ("unpadded month", "nightly-2026-9-22", None),
+            ("bare nightly", "nightly", None),
+            ("env option-like value", good, "--help"),
+            ("env trailing newline", good, good + "\n"),
+            ("env trailing space", good, good + " "),
+            ("profile trailing space", good + " ", None),
+            ("century non-leap year", "nightly-2100-02-29", None),
+        ]
+        for label, profile_nightly, env_nightly in cases:
+            with self.subTest(label):
+                res = self._miri_run(profile_nightly, env_nightly)
+                self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertIn("on or after " + self.MIRI_FLOOR, res.stderr)
+                self.assertFalse(any(c[0] == "rustc" for c in self.calls), self.calls)
+                self.assertFalse(any(c[0] == "cargo" and "miri" in c for c in self.calls), self.calls)
+
+    def test_b2_miri_accepts_floor_leap_and_later_nightlies(self):
+        for value in (self.MIRI_FLOOR, "nightly-2028-02-29", "nightly-2027-01-01"):
+            with self.subTest(value):
+                res = self._miri_run(value)
+                self.assertEqual(res.returncode, 0, res.stderr)
+                self.assertIn(["rustc", "+" + value, "-vV"], self.calls)
+                self.assertIn(["cargo", "+" + value, "miri", "setup"], self.calls)
+                self.assertTrue(any(c[:4] == ["cargo", "+" + value, "miri", "test"] for c in self.calls), self.calls)
+
+    def test_b2_miri_env_nightly_overrides_profile_when_both_valid(self):
+        profile_value, env_value = "nightly-2026-10-01", "nightly-2027-03-05"
+        res = self._miri_run(profile_value, env_value)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(["cargo", "+" + env_value, "miri", "setup"], self.calls)
+        self.assertTrue(any(c[:4] == ["cargo", "+" + env_value, "miri", "test"] for c in self.calls), self.calls)
+        self.assertFalse(any("+" + profile_value in c for c in self.calls), self.calls)
+
+    def test_b2_miri_without_packages_ignores_stale_nightly(self):
+        res = self._miri_run("nightly-2026-01-01", miri_args="")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("Miri has nothing to run", res.stderr)
+        self.assertFalse(any(c[0] == "rustc" for c in self.calls), self.calls)
+        self.assertFalse(any(c[0] == "cargo" and "miri" in c for c in self.calls), self.calls)
+
+    def test_b2_miri_floor_constant_matches_policy(self):
+        import importlib.util
+        import re
+        text = (KIT / "tools/check.sh").read_text()
+        match = re.search(r'^readonly MIRI_MIN_NIGHTLY="([^"]+)"', text, re.MULTILINE)
+        self.assertIsNotNone(match, "readonly MIRI_MIN_NIGHTLY not found in tools/check.sh")
+        spec = importlib.util.spec_from_file_location("rp_policy_b2", KIT / "tools/policy.py")
+        policy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(policy)
+        self.assertEqual(match.group(1), policy.MIRI_MIN_NIGHTLY)
+
+
 if __name__ == "__main__":
     unittest.main()

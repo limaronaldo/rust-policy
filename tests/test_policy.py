@@ -1783,6 +1783,320 @@ class SecurityRegressions(unittest.TestCase):
         ))
 
 
+    def test_v150_codex_b1_o1_o2_raw_mod_shebang_and_cfg_test_scopes(self):
+        lib = "crates/core/src/lib.rs"
+
+        def put(repo, rel, text):
+            p = pathlib.Path(repo) / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(text, encoding="utf-8")
+
+        def p09(mutate, expect, *needles):
+            repo = consumer()
+            mutate(repo)
+            rc, out = self.run_check(repo)
+            if expect:
+                self.assertEqual(rc, 1, out)
+                self.assertIn("error: P09 ", out)
+                for needle in needles:
+                    self.assertIn(needle, out)
+            else:
+                self.assertNotIn("error: P09 ", out)
+
+        def decls(text, rel=None):
+            def mutate(repo):
+                edit(repo, lib, lambda t: t + "\n" + text)
+                if rel:
+                    put(repo, rel, "#![allow(dead_code)]\n")
+            return mutate
+
+        # B1: raw-identifier `mod` declarations count as production declarations
+        gen = "crates/core/src/gen.rs"
+        for label, text, rel, expect in (
+            ("raw-cfg-pair", "#[cfg(test)]\nmod r#gen;\n#[cfg(not(test))]\nmod r#gen;\n", gen, True),
+            ("mixed-plain-raw", "#[cfg(test)]\nmod gen;\n#[cfg(not(test))]\npub(crate) mod r#gen;\n", gen, True),
+            ("mod-rs", "#[cfg(test)]\nmod r#gen;\n#[cfg(not(test))]\nmod r#gen;\n", "crates/core/src/gen/mod.rs", True),
+            ("raw-test-only", "#[cfg(test)]\nmod r#gen;\n", gen, False),
+            ("raw-test-path", '#[cfg(test)]\n#[path = "gen.rs"]\nmod r#gen;\n', gen, False),
+        ):
+            with self.subTest(b1=label):
+                p09(decls(text, rel), expect, *([rel] if expect else []))
+
+        # O1: a real shebang is blanked; `#![..]` in any spelling is never a shebang
+        def shape(src):
+            code, bare = POLICY.lex(src)
+            nl = [i for i, c in enumerate(src) if c == "\n"]
+            for out in (code, bare):
+                self.assertEqual(len(out), len(src), repr(src))
+                self.assertEqual([i for i, c in enumerate(out) if c == "\n"], nl, repr(src))
+            return code, bare
+
+        def attrs_of(src):
+            code, bare = shape(src)
+            return code, bare, list(POLICY.attributes(code, bare))
+
+        code, bare, found = attrs_of("#!/usr/bin/env -S rust-script [draft\n#![warn(missing_docs)]\n")
+        self.assertEqual([(a[0], a[4], POLICY.line_of(code, a[1])) for a in found], [(True, 0, 2)])
+        self.assertTrue(POLICY.has_crate_lint(code, bare, ("warn",), "missing_docs"))
+
+        code, bare = shape('#!/usr/bin/env -S cargo -Zscript "\nfn main() {}\n')
+        self.assertIn("fn main() {}", code)
+        self.assertIn("fn main() {}", bare)
+
+        code, bare, found = attrs_of("#!/bin/sh /*\n#![deny(unsafe_code)]\n")
+        self.assertEqual([(a[0], a[4]) for a in found], [(True, 0)])
+
+        code, bare, found = attrs_of("\ufeff#!/x [\n#![warn(missing_docs)]\n")
+        self.assertEqual(code[0], "\ufeff")
+        self.assertEqual(code[1:7], " " * 6)
+        self.assertEqual([(a[0], a[4]) for a in found], [(True, 0)])
+
+        for offset, src in (
+            (0, "#![deny(unsafe_code)]"),
+            (0, "#!  [deny(x)]"),
+            (0, "#!\n[deny(x)]"),
+            (0, "#! /* c */ [deny(x)]"),
+            (0, "#! // c\n[deny(x)]"),
+            (1, "\ufeff#![deny(x)]"),
+        ):
+            with self.subTest(not_shebang=src):
+                code, bare, found = attrs_of(src)
+                self.assertEqual(code[offset:offset + 2], "#!")
+                self.assertEqual([(a[0], a[1]) for a in found], [(True, offset)])
+
+        self.assertEqual(POLICY.lex("#!"), ("  ", "  "))
+        self.assertEqual(POLICY.lex("fn a(){}\n#!x"), ("fn a(){}\n#!x",) * 2)
+
+        # O2: P09 walks every enclosing #[cfg(test)] module scope
+        group = sorted(POLICY.GROUP_LINTS)[0]
+        self.assertIn(group, POLICY.GROUP_LINTS)
+        cases = (
+            (False, '#[cfg(test)]\nmod tests {\n    mod nested {\n        #![allow(dead_code, reason = "fixtures")]\n    }\n}\n'),
+            (False, "#[cfg(test)]\nmod tests { mod a { mod b { #![allow(dead_code)] } } }\n"),
+            (False, "#[cfg(test)]\nmod tests { fn f() { #![allow(unused_variables)] } }\n"),
+            (False, "#[cfg(test)]\nmod tests { #[allow(dead_code)]\n mod fixtures {} }\n"),
+            (False, "#[cfg(test)]\nmod tests { #![allow(dead_code)] }\n"),
+            (True, "#[cfg(test)] mod t {}\npub mod prod {\n    #![allow(dead_code)]\n}\n"),
+            (True, "#[cfg(test)] mod t { mod i {} }\npub mod prod { mod nested { #![allow(dead_code)] } }\n"),
+            (True, "#[cfg(test)]\nfn helper() {}\nmod prod { mod n { #![allow(dead_code)] } }\n"),
+            (True, 'const S: &str = "#[cfg(test)] mod t {";\nmod prod { #![allow(dead_code)] }\n'),
+            (True, "#[cfg(not(test))]\nmod x { mod y { #![allow(dead_code)] } }\n"),
+            (True, '#[cfg(any(test, feature = "f"))]\nmod x { mod y { #![allow(dead_code)] } }\n'),
+            (True, f"#[cfg(test)]\nmod tests {{ mod n {{ #![allow({group})] }} }}\n"),
+            (True, "#[cfg(test)]\nmod tests { mod n { #![rustfmt::skip] } }\n"),
+        )
+        for expect, text in cases:
+            with self.subTest(o2=text):
+                p09(decls(text), expect)
+
+    def test_v150_codex_b3_base_members_and_renames(self):
+        lint = '[lints.rust]\nmissing_docs = "deny"\n'
+        pad = "".join(f'pad{n} = "padding-line-{n}"\n' for n in range(8))
+
+        def pkg(name, lints="", padding=False):
+            body = f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
+            if padding:
+                body += "\n[package.metadata.pad]\n" + pad
+            return body + "\n" + lints
+
+        def put(repo, path, text):
+            f = pathlib.Path(repo) / path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+            if path.endswith("Cargo.toml"):
+                src = f.parent / "src" / "lib.rs"
+                if not src.exists():
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    src.write_text("")
+
+        def git_(repo, *args):
+            subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True)
+
+        def set_ws(repo, members, exclude=()):
+            f = pathlib.Path(repo) / "Cargo.toml"
+            t = re.sub(r"(?ms)^(members|exclude)\s*=\s*\[.*?\]\s*\n", "", f.read_text())
+            t = t.replace("[workspace]\n", f"[workspace]\nmembers = {json.dumps(list(members))}\nexclude = {json.dumps(list(exclude))}\n", 1)
+            f.write_text(t)
+
+        def run(base_fn, head_fn):
+            repo = consumer()
+            for d in ("crates", "examples", "fixtures"):
+                shutil.rmtree(pathlib.Path(repo) / d, ignore_errors=True)
+            base_fn(repo)
+            commit(repo)
+            head_fn(repo)
+            commit(repo)
+            r = policy(repo, "check", "--base", "HEAD^1", ci=True)
+            return r.stdout + r.stderr
+
+        def p02(out, path):
+            return [ln for ln in out.splitlines() if "P02" in ln and path in ln]
+
+        # N1: excluded base manifest with the same name as a new member is not compared
+        def n1_base(repo):
+            set_ws(repo, ["crates/*"], ["examples/tool"])
+            put(repo, "examples/tool/Cargo.toml", pkg("tool", lint))
+
+        def n1_head(repo):
+            put(repo, "crates/new/Cargo.toml", pkg("tool"))
+
+        self.assertEqual(p02(run(n1_base, n1_head), "crates/new/Cargo.toml"), [])
+
+        # N2: non-member fixture manifests (ambiguous names) are not compared
+        def n2_base(repo):
+            set_ws(repo, ["crates/*"])
+            put(repo, "fixtures/a/Cargo.toml", pkg("tool", lint))
+            put(repo, "fixtures/b/Cargo.toml", pkg("tool", lint))
+
+        def n2_head(repo):
+            put(repo, "crates/tool/Cargo.toml", pkg("tool"))
+
+        self.assertEqual(p02(run(n2_base, n2_head), "crates/tool/Cargo.toml"), [])
+
+        # N3: glob-matched base dir listed in exclude is not a member
+        def n3_base(repo):
+            set_ws(repo, ["crates/*"], ["crates/legacy"])
+            put(repo, "crates/legacy/Cargo.toml", pkg("shared", lint))
+
+        def n3_head(repo):
+            put(repo, "crates/shared/Cargo.toml", pkg("shared"))
+
+        self.assertEqual(p02(run(n3_base, n3_head), "crates/shared/Cargo.toml"), [])
+
+        # P1: git rename of a member manifest keeps the comparison (package renamed, so only rename detection can match)
+        def p1_base(repo):
+            set_ws(repo, ["crates/*"])
+            put(repo, "crates/old/Cargo.toml", pkg("old", lint, padding=True))
+
+        def p1_head(repo):
+            git_(repo, "mv", "crates/old", "crates/new")
+            put(repo, "crates/new/Cargo.toml", pkg("renamed", "", padding=True))
+
+        self.assertTrue(p02(run(p1_base, p1_head), "crates/new/Cargo.toml"))
+
+        # P2: deleted base member and new member with the same name, dissimilar content: unique-name fallback
+        def p2_base(repo):
+            set_ws(repo, ["crates/*"])
+            put(repo, "crates/a/Cargo.toml", pkg("foo", lint))
+
+        def p2_head(repo):
+            shutil.rmtree(pathlib.Path(repo) / "crates/a")
+            put(repo, "crates/b/Cargo.toml", pkg("foo", padding=True))
+
+        self.assertTrue(p02(run(p2_base, p2_head), "crates/b/Cargo.toml"))
+
+        # P3: non-virtual base root package with deny lints becomes virtual root plus crates/app
+        state = {}
+
+        def p3_base(repo):
+            set_ws(repo, ["crates/*"])
+            state["orig"] = (pathlib.Path(repo) / "Cargo.toml").read_text()
+            put(repo, "Cargo.toml", state["orig"] + "\n" + pkg("app", lint))
+
+        def p3_head(repo):
+            put(repo, "Cargo.toml", state["orig"])
+            put(repo, "crates/app/Cargo.toml", pkg("app"))
+
+        self.assertTrue(p02(run(p3_base, p3_head), "crates/app/Cargo.toml"))
+
+
+    def test_v150_codex_b4_workflow_triggers_flow(self):
+        wt = POLICY.workflow_triggers
+        clean = (
+            ("on: {push: {branches: ['main', 'release/**']}}", {"push"}),
+            ('on: {push: {branches: [main, "release/**"]}, pull_request: {types: [opened]}}',
+             {"push", "pull_request"}),
+            ("on: {push: {branches: ['main',\n    'release/**']},\n  workflow_dispatch: {}}",
+             {"push", "workflow_dispatch"}),
+            ("on:\n  {push: {branches: ['a,b', '}']}, schedule: [{cron: '0 0 * * *'}]}",
+             {"push", "schedule"}),
+            ("on:\n  push: {branches: [main,\n      dev]}\n  workflow_dispatch:",
+             {"push", "workflow_dispatch"}),
+            ("on: [push, 'pull_request']", {"push", "pull_request"}),
+        )
+        for text, want in clean:
+            with self.subTest(clean=text):
+                self.assertEqual(wt(text), (want, set()))
+        for text in ("on: {pull_request_target: {types: [opened]}}", "on:\n  [pull_request_target]"):
+            with self.subTest(detected=text):
+                self.assertIn("pull_request_target", wt(text)[0])
+        unsupported_cases = (
+            'on: {"pull_request\\u005ftarget": {}}',
+            "on: {*t : {}}",
+            "on: *a",
+            "on: {push: {branches: ['main']}",
+            "on: ['pull_\n  request_target']",
+            "on: [{push: {}}]",
+            "on: {? push}",
+        )
+        for text in unsupported_cases:
+            with self.subTest(unsupported=text):
+                self.assertTrue(wt(text)[1])
+
+        def mutate(repo):
+            p = pathlib.Path(repo) / ".github/workflows/b4-flow.yml"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("name: flow\non: {push: {branches: ['main', 'release/**']}}\njobs:\n  b:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ok\n")
+
+        repo = consumer()
+        mutate(repo)
+        rc, out = self.run_check(repo)
+        self.assertEqual(rc, 0, out)
+
+    def test_v150_codex_b5_yaml_float_scanner(self):
+        scan = POLICY.yaml_unquoted_float_versions
+        flagged = (
+            ("rust: 1.100", [1]),
+            ("toolchain: 1.70 # pin", [1]),
+            ("  - rust: 1.100", [1]),
+            ("env: {RUSTUP_TOOLCHAIN: &rust_version 1.100}", [1]),
+            ("RUSTUP_TOOLCHAIN: &v 1.100", [1]),
+            ("rust: [stable, 1.100]", [1]),
+            ("matrix: {include: [{rust: 1.100}]}", [1]),
+            ("matrix: {rust: [stable,\n  1.100]}", [2]),
+            ("toolchain:\n  - stable\n  - &x 1.100", [3]),
+            ("rust:\n  1.100", [2]),
+            ("rust:\n  [1.100]", [2]),
+            ("'rust-version': !!float 1.100", [1]),
+            ("- run: |\n    echo\n  toolchain: 1.100", [3]),
+        )
+        for text, expect in flagged:
+            with self.subTest(flag=text):
+                self.assertEqual(scan(text), expect)
+        clean = (
+            "- run: |\n    printf '%s\\n' '{rust: 1.100}'",
+            "run: >-\n  rust: 1.100",
+            "run: |2+\n    rust: 1.100",
+            "run: echo {rust: 1.100}",
+            'run: "{rust: 1.100}"',
+            "- '{rust: 1.100}'",
+            'rust: "1.100"',
+            "rust: '1.100'",
+            "rust: !!str 1.100",
+            "rust: 1.100.0",
+            "rust: stable",
+            "rust: *anchor",
+            "version: 1.100",
+        )
+        for text in clean:
+            with self.subTest(clean=text):
+                self.assertEqual(scan(text), [])
+
+        def put(body):
+            def mutate(repo):
+                p = pathlib.Path(repo) / ".github/workflows/b5-scan.yml"
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(body)
+            return mutate
+
+        repo = consumer()
+        put("on: push\njobs:\n  t:\n    steps:\n      - run: |\n          printf '%s\\n' '{rust: 1.100}'\n")(repo)
+        rc, out = self.run_check(repo)
+        self.assertEqual(rc, 0, out)
+        out = self.assertFinding(put("on: push\nenv: {RUSTUP_TOOLCHAIN: &rust_version 1.100}\n"), "P15")
+        self.assertIn("unquoted two-part Rust version", out)
+
+
 class Tables(unittest.TestCase):
     def test_rules_table_matches_guide(self):
         rules = tomllib.loads((KIT / "guide/rules.toml").read_text())

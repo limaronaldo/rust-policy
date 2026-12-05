@@ -218,14 +218,31 @@ def ws_rel(rel, ws_dir="."):
     return rel if ws_dir in (".", "") else f"{ws_dir}/{rel}"
 
 
+def root_manifest_value(manifest, key):
+    """Effective root value: explicit [package] string > inherited/virtual [workspace.package]."""
+    ws_pkg = (manifest.get("workspace") or {}).get("package") or {}
+    pkg = manifest.get("package")
+    if not isinstance(pkg, dict):                 # virtual workspace
+        return ws_pkg.get(key)
+    if key not in pkg:
+        return "2015" if key == "edition" else ws_pkg.get(key)   # Cargo default edition is 2015
+    v = pkg[key]
+    if v == {"workspace": True}:
+        return ws_pkg.get(key)                    # None -> caller exits
+    return v                                      # str, or invalid type -> caller exits
+
+
 def render_profile(root, args, meta, ws_dir="."):
     manifest = tomllib.loads((root / ws_rel("Cargo.toml", ws_dir)).read_text(encoding="utf-8"))
-    ws_pkg = (manifest.get("workspace") or {}).get("package") or {}
-    pkg = manifest.get("package") or {}
-    msrv = args.msrv or ws_pkg.get("rust-version") or pkg.get("rust-version")
-    edition = args.edition or ws_pkg.get("edition") or pkg.get("edition")
+    root_pkg = manifest.get("package")
+    msrv = args.msrv or root_manifest_value(manifest, "rust-version")
+    edition = args.edition or root_manifest_value(manifest, "edition")
+    if not args.edition and isinstance(root_pkg, dict) and "edition" not in root_pkg:
+        sys.exit("root [package] has no edition (Cargo default 2015); set edition or pass --edition")
     if not isinstance(msrv, str) or not isinstance(edition, str):
-        sys.exit("cannot read rust-version and edition from Cargo.toml; pass --msrv and --edition")
+        sys.exit("cannot read rust-version and edition from the root Cargo.toml "
+                 "([package] strings, or {workspace = true} with a matching [workspace.package] key); "
+                 "pass --msrv and --edition")
     if not policy.VERSION2.fullmatch(msrv):
         sys.exit(f"invalid rust-version / --msrv: {msrv!r} (expected e.g. 1.85)")
     if edition not in ("2021", "2024"):
@@ -359,11 +376,9 @@ def manifest_forbids_unsafe(repo, path, ws_dir="."):
     return policy.lint_level(pkg_rust.get("unsafe_code")) == "forbid"
 
 
-def source_edits(repo, meta, profile_text, edit, ws_dir="."):
-    prof = tomllib.loads(profile_text)
-    crates = prof.get("crates") or {}
-    unsafe = set(crates.get("unsafe_allowed") or [])
-    libs = set(crates.get("libraries") or [])
+def source_edits(repo, meta, plan, edit, ws_dir="."):
+    unsafe = set(plan["unsafe_allowed"])
+    libs = set(plan["libraries"])
     todo = []
     for path, p in sorted(members(repo.root, meta).items()):
         forbids_via_manifest = manifest_forbids_unsafe(repo, path, ws_dir=ws_dir)
@@ -508,7 +523,7 @@ def main():
         repo.write(dst, replace_block(repo.read(dst), kit.text(src), "<!-- BEGIN rust-policy", "<!-- END rust-policy -->", False),
                    "managed block")
     if not full:
-        return finish(repo, args, sha, profile, meta, minimal=True, optional=optional, has_blocks=has_blocks, ws_dir=ws_dir)
+        return finish(repo, args, sha, profile, plan, meta, minimal=True, optional=optional, has_blocks=has_blocks, ws_dir=ws_dir)
     caller = kit.text(kit.CALLER_TEMPLATE)
     for k, v in {"{policy_repo}": kit.POLICY_REPO, "{policy_sha}": sha, "{version}": kit.VERSION,
                  "{default_branch}": json.dumps(branch)}.items():
@@ -535,10 +550,10 @@ def main():
     repo.write(".gitattributes", replace_block(repo.read(".gitattributes"), kit.text("templates/gitattributes.block"),
                                                "# BEGIN rust-policy", "# END rust-policy", True), "LF for managed files")
 
-    return finish(repo, args, sha, profile, meta, minimal=False, optional=optional, has_blocks=has_blocks, ws_dir=ws_dir)
+    return finish(repo, args, sha, profile, plan, meta, minimal=False, optional=optional, has_blocks=has_blocks, ws_dir=ws_dir)
 
 
-def finish(repo, args, sha, profile, meta, minimal, optional, has_blocks, ws_dir="."):
+def finish(repo, args, sha, profile, plan, meta, minimal, optional, has_blocks, ws_dir="."):
     root = repo.root
     edition = tomllib.loads(profile)["toolchain"]["edition"]
     if repo.read("rust-policy.toml") is None:
@@ -581,7 +596,7 @@ def finish(repo, args, sha, profile, meta, minimal, optional, has_blocks, ws_dir
     for path, p in members(root, meta).items():
         if not p.get("rust_version"):
             todo.append(f"{path}/Cargo.toml: declare rust-version (or rust-version.workspace = true)")
-    todo += source_edits(repo, meta, profile, args.edit_sources, ws_dir=ws_dir)
+    todo += source_edits(repo, meta, plan, args.edit_sources, ws_dir=ws_dir)
 
     files, blocks, caller_sum = kit.sums()
     installed_files = set(kit.MANAGED_FILES) | set(optional) | {p for p in kit.OPTIONAL_FILES if (root / p).is_file()}
