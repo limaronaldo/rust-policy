@@ -2108,6 +2108,111 @@ class SecurityRegressions(unittest.TestCase):
         out = self.assertFinding(put("on: push\nenv: {RUSTUP_TOOLCHAIN: &rust_version 1.100}\n"), "P15")
         self.assertIn("unquoted two-part Rust version", out)
 
+    def test_v151_implicit_path_dep_members_and_linear_yaml_scanning(self):
+        import time
+
+        lint = '[lints.clippy]\nunwrap_used = "deny"\n'
+        pad = "".join(f'pad{n} = "padding-line-{n}"\n' for n in range(8))
+
+        def pkg(name, deps="", lints="", padding=False):
+            body = f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n'
+            if padding:
+                body += "\n[package.metadata.pad]\n" + pad
+            if deps:
+                body += "\n[dependencies]\n" + deps
+            return body + "\n" + lints
+
+        def put(repo, path, text):
+            f = pathlib.Path(repo) / path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+            if path.endswith("Cargo.toml"):
+                src = f.parent / "src" / "lib.rs"
+                if not src.exists():
+                    src.parent.mkdir(parents=True, exist_ok=True)
+                    src.write_text("")
+
+        def run_standalone(base_fn, head_fn):
+            repo = consumer()
+            for d in ("crates", "domain", "leaf", "nested"):
+                shutil.rmtree(pathlib.Path(repo) / d, ignore_errors=True)
+            edit(repo, "rust-policy.toml", lambda t: t.replace('ci = "reusable"', 'ci = "standalone"'))
+            (pathlib.Path(repo) / "Cargo.toml").write_text('[workspace]\nresolver = "2"\nmembers = ["crates/app"]\n')
+            base_fn(repo)
+            commit(repo)
+            head_fn(repo)
+            commit(repo)
+            r = policy(repo, "check", "--base", "HEAD^1", ci=True)
+            return r.stdout + r.stderr
+
+        def p02(out, path):
+            return [ln for ln in out.splitlines() if "P02" in ln and path in ln]
+
+        # Implicit path-dep member (and transitive leaf) detected on rename/move
+        def imp_base(repo):
+            put(repo, "crates/app/Cargo.toml", pkg("app", deps='domain = { path = "../../domain" }\n'))
+            put(repo, "domain/Cargo.toml", pkg("domain", deps='leaf = { path = "../leaf" }\n', lints=lint, padding=True))
+            put(repo, "leaf/Cargo.toml", pkg("leaf", lints=lint))
+
+        def imp_head(repo):
+            shutil.rmtree(pathlib.Path(repo) / "domain")
+            shutil.rmtree(pathlib.Path(repo) / "leaf")
+            put(repo, "crates/app/Cargo.toml", pkg("app", deps='domain = { path = "../domain-moved" }\n'))
+            put(repo, "crates/domain-moved/Cargo.toml", pkg("domain", deps='leaf = { path = "../leaf-moved" }\n', padding=True))
+            put(repo, "crates/leaf-moved/Cargo.toml", pkg("leaf"))
+
+        out_imp = run_standalone(imp_base, imp_head)
+        self.assertTrue(p02(out_imp, "crates/domain-moved/Cargo.toml"), out_imp)
+        self.assertTrue(p02(out_imp, "crates/leaf-moved/Cargo.toml"), out_imp)
+
+        # Workspace-inherited path dependency (`workspace = true`) also recognized as implicit base member
+        def ws_dep_base(repo):
+            (pathlib.Path(repo) / "Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["crates/app"]\n\n'
+                '[workspace.dependencies]\ndomain = { path = "domain" }\n'
+            )
+            put(repo, "crates/app/Cargo.toml", pkg("app", deps="domain = { workspace = true }\n"))
+            put(repo, "domain/Cargo.toml", pkg("domain", lints=lint))
+
+        def ws_dep_head(repo):
+            shutil.rmtree(pathlib.Path(repo) / "domain")
+            (pathlib.Path(repo) / "Cargo.toml").write_text(
+                '[workspace]\nresolver = "2"\nmembers = ["crates/app"]\n\n'
+                '[workspace.dependencies]\ndomain = { path = "crates/domain-new" }\n'
+            )
+            put(repo, "crates/domain-new/Cargo.toml", pkg("domain"))
+
+        out_ws_dep = run_standalone(ws_dep_base, ws_dep_head)
+        self.assertTrue(p02(out_ws_dep, "crates/domain-new/Cargo.toml"), out_ws_dep)
+
+        # Nested [workspace] path dependency is NOT an implicit member of the outer workspace
+        def nested_base(repo):
+            put(repo, "crates/app/Cargo.toml", pkg("app", deps='ext = { path = "../../nested/ext" }\n'))
+            (pathlib.Path(repo) / "nested").mkdir(parents=True, exist_ok=True)
+            (pathlib.Path(repo) / "nested/Cargo.toml").write_text('[workspace]\nresolver = "2"\nmembers = ["ext"]\n')
+            put(repo, "nested/ext/Cargo.toml", pkg("ext", lints=lint))
+
+        def nested_head(repo):
+            shutil.rmtree(pathlib.Path(repo) / "nested")
+            put(repo, "crates/app/Cargo.toml", pkg("app", deps='ext = { path = "../ext" }\n'))
+            put(repo, "crates/ext/Cargo.toml", pkg("ext"))
+
+        out_nested = run_standalone(nested_base, nested_head)
+        self.assertEqual(p02(out_nested, "crates/ext/Cargo.toml"), [], out_nested)
+
+        # Linear collect_flow & non-backtracking YAML_KEY (L2-001)
+        t0 = time.perf_counter()
+        self.assertEqual(POLICY.yaml_unquoted_float_versions("a: [\n" + ("  1,\n" * 10000)), [])
+        self.assertLess(time.perf_counter() - t0, 1.0)
+
+        t1 = time.perf_counter()
+        self.assertIsNone(POLICY.YAML_KEY.match("a" + (" " * 50000) + "b"))
+        self.assertLess(time.perf_counter() - t1, 0.2)
+
+        # Multiline backslash-escaped newline in double-quoted flow scalar stays consistent
+        st, items, i_end, _end, _buf = POLICY.collect_flow(['["foo\\', 'bar", 1]'], 0, 0)
+        self.assertEqual((st, i_end, len(items)), ("ok", 1, 2))
+
 
 class Tables(unittest.TestCase):
     def test_rules_table_matches_guide(self):

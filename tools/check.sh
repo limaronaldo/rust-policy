@@ -220,8 +220,24 @@ select_package_features() {
 run_clippy() {
   assert_toolchain || return 1
   load_workspace || return 1
-  local log status=0 pkg flags unsafe_text ratcheted=() lints=()
+  local log status=0 pkg flags unsafe_text ratchet_pkgs rp rtok has_rustc_ratchet=0
+  local ratchet_pkg_list=() ratcheted=() lints=() build_env=()
   unsafe_text="$(profile unsafe_args)" || return 1
+  ratchet_pkgs="$(profile ratchet_packages)" || return 1
+  read -r -a ratchet_pkg_list <<<"$ratchet_pkgs"
+  for rp in ${ratchet_pkg_list[@]+"${ratchet_pkg_list[@]}"}; do
+    flags="$(profile "ratchet_allow:$rp")" || return 1
+    read -r -a ratcheted <<<"$flags"
+    for rtok in ${ratcheted[@]+"${ratcheted[@]}"}; do
+      if [ "$rtok" != "-A" ] && [[ "$rtok" != clippy::* ]]; then
+        has_rustc_ratchet=1
+        break 2
+      fi
+    done
+  done
+  # CARGO_BUILD_WARNINGS=deny fails on warnings from local path-dependency units that do not
+  # receive another package's -A ratchet flags; omit it while a rustc-level ratchet is active.
+  [ "$has_rustc_ratchet" -eq 0 ] && build_env=(env CARGO_BUILD_WARNINGS=deny)
   log="$(mktemp)" || return 1
   # Apply ratchet allowances only to their package. An exception in one library cannot
   # remove -D warnings from another library. All-unsafe workspaces need no empty safe run.
@@ -235,7 +251,7 @@ run_clippy() {
       *" -p $pkg "*) ;;
       *) lints+=(-F unsafe_code) ;;
     esac
-    CARGO_BUILD_WARNINGS=deny cargo clippy -p "$pkg" --all-targets --no-deps --locked ${qualified_extra[@]+"${qualified_extra[@]}"} \
+    ${build_env[@]+"${build_env[@]}"} cargo clippy -p "$pkg" --all-targets --no-deps --locked ${qualified_extra[@]+"${qualified_extra[@]}"} \
       -- ${lints[@]+"${lints[@]}"} 2>&1 | tee -a "$log" || status=$?
   done
   # Cargo [lints] can emit E0602 without failing -D warnings.
@@ -287,7 +303,7 @@ pkgs = [p for p in m.get("packages", []) if p["id"] in members]
 if not pkgs or not any("targets" in p for p in pkgs):
     print("true")
 else:
-    ok = any(set(t.get("kind", [])) & {"lib", "rlib", "dylib", "proc-macro"} for p in pkgs for t in p.get("targets", []))
+    ok = any(set(t.get("kind", [])) & {"lib", "rlib", "proc-macro"} for p in pkgs for t in p.get("targets", []))
     print("true" if ok else "false")
 ')" || has_doc="true"
     fi

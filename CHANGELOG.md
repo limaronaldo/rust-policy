@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.5.1 (2026-12-06)
+
+Post-canary independent code review fixes (`4× claude-sonnet-5-5 xhigh` via `claude-consultores` + empirical probes on Rust `1.100.1`). Guide stays at `1.5.0`.
+
+- `tools/check.sh` (`L1-001`): omit `CARGO_BUILD_WARNINGS=deny` on `run_clippy()` while any workspace package has an active rustc-level ratchet (non-`clippy::` lint), preventing Cargo's build-wide warning denial from failing dependent crates on a path dependency's ratcheted backlog warnings (`-D warnings`, `-F ...`, and the `E0602` / `unknown lint` check remain active; `CARGO_BUILD_WARNINGS=deny` stays enabled when no rustc-level ratchet is active, including clippy-only ratchets).
+- `tools/check.sh` (`L1-002`): exclude `dylib` from the `has_doc` library target-kind set (`{"lib", "rlib", "proc-macro"}`) so `test.runner = "nextest"` workspaces whose only library targets are `crate-type = ["dylib"]` skip `cargo test --workspace --doc` instead of failing with `no library targets found`.
+- `tools/policy.py` (`L1-003` / `EXT-CODEX-001`): include transitive in-workspace path-dependency members (including `[workspace.dependencies]` inherited via `workspace = true`, while honoring `workspace.exclude` and stopping at nested `[workspace]` roots) in `base_member_manifests()` so `P02` preserves base lint baselines when implicit workspace members are renamed or relocated.
+- `tools/policy.py` (`L2-001`): make `collect_flow()` scan continuation lines incrementally in linear time `O(total chars)` (calling `yaml_flow_split()` once on the assembled buffer) and replace `YAML_KEY`'s lazy quantifier with a possessive `[^:]*+` to prevent quadratic CPU blowup on adversarial workflow files.
+
 ## 1.5.0 (2026-12-01)
 
 Rust `1.100.1` readiness, Cargo 1.100 lint & supply-chain hardening, Miri cache secret-leak floor, and 3-digit minor-version test coverage. Guide advances from `1.4.0` to `1.5.0`.
