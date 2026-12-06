@@ -1208,7 +1208,7 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
         base_members_cache = None
 
         def base_member_manifests():
-            """Manifest paths that were real workspace members (or the root package) at base."""
+            """Manifest paths that were real workspace members (explicit, implicit path-dep, or root package) at base."""
             nonlocal base_members_cache
             if base_members_cache is not None:
                 return base_members_cache
@@ -1218,8 +1218,10 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
             except tomllib.TOMLDecodeError:
                 wm = {}
             found = set()
+            parsed = {}
             if isinstance(wm.get("package"), dict):
                 found.add(old_ws_cargo)
+                parsed[old_ws_cargo] = wm
             wsd = wm.get("workspace")
             if not isinstance(wsd, dict):
                 base_members_cache = found
@@ -1234,20 +1236,94 @@ def check_versions(r, base, root_manifest=None, meta=None, entries=None, ws_dir=
             def split(s):
                 return [] if s == "." else s.split("/")
 
+            def under_ws(d):
+                if d.startswith("/") or d == ".." or d.startswith("../"):
+                    return False
+                return ws_base == "." or d == ws_base or d.startswith(ws_base + "/")
+
             raw_members = wsd.get("members")
             raw_exclude = wsd.get("exclude")
             pats = [n for n in map(norm, raw_members if isinstance(raw_members, list) else []) if n]
             excl = [n for n in map(norm, raw_exclude if isinstance(raw_exclude, list) else []) if n]
             literal = {n for n in pats if not any(c in n for c in "*?[")}
-            for f in (git("ls-tree", "-r", "-z", "--name-only", base) or "").split("\0"):
-                if not (f == "Cargo.toml" or f.endswith("/Cargo.toml")):
-                    continue
+            all_manifests = {
+                f for f in (git("ls-tree", "-r", "-z", "--name-only", base) or "").split("\0")
+                if f == "Cargo.toml" or f.endswith("/Cargo.toml")
+            }
+            for f in all_manifests:
                 d = posixpath.dirname(f) or "."
                 if not any(_glob_parts(split(x), split(d)) for x in pats):
                     continue
                 if d not in literal and any(d == x or d.startswith(x + "/") for x in excl):
                     continue
                 found.add(f)
+
+            ws_deps = wsd.get("dependencies") if isinstance(wsd.get("dependencies"), dict) else {}
+            ws_dep_paths = {
+                k: v["path"] for k, v in ws_deps.items()
+                if isinstance(v, dict) and isinstance(v.get("path"), str)
+            }
+
+            def load_base_manifest(path):
+                if path not in parsed:
+                    raw_m = git("show", f"{base}:{path}")
+                    try:
+                        parsed[path] = tomllib.loads(raw_m) if raw_m else {}
+                    except tomllib.TOMLDecodeError:
+                        parsed[path] = {}
+                return parsed[path]
+
+            def has_nested_workspace(cand_dir):
+                cur_d = cand_dir
+                while cur_d != ws_base:
+                    anc_m = "Cargo.toml" if cur_d == "." else f"{cur_d}/Cargo.toml"
+                    if anc_m in all_manifests and isinstance(load_base_manifest(anc_m).get("workspace"), dict):
+                        return True
+                    parent = posixpath.dirname(cur_d) or "."
+                    if parent == cur_d:
+                        break
+                    cur_d = parent
+                return False
+
+            def path_dep_targets(m_dict, m_dir):
+                tables = [m_dict[s] for s in ("dependencies", "dev-dependencies", "build-dependencies")
+                          if isinstance(m_dict.get(s), dict)]
+                tgt = m_dict.get("target")
+                if isinstance(tgt, dict):
+                    for cfg_tbl in tgt.values():
+                        if isinstance(cfg_tbl, dict):
+                            tables.extend(cfg_tbl[s] for s in ("dependencies", "dev-dependencies", "build-dependencies")
+                                          if isinstance(cfg_tbl.get(s), dict))
+                targets = []
+                for tbl in tables:
+                    for dep_name, spec in tbl.items():
+                        if not isinstance(spec, dict):
+                            continue
+                        if isinstance(spec.get("path"), str):
+                            targets.append(posixpath.normpath(posixpath.join(m_dir, spec["path"])).rstrip("/"))
+                        elif spec.get("workspace") is True and dep_name in ws_dep_paths:
+                            targets.append(posixpath.normpath(posixpath.join(ws_base, ws_dep_paths[dep_name])).rstrip("/"))
+                return targets
+
+            queue = sorted(found)
+            visited = set(found)
+            while queue:
+                cur = queue.pop()
+                cm = load_base_manifest(cur)
+                cur_dir = posixpath.dirname(cur) or "."
+                for cand_dir in path_dep_targets(cm, cur_dir):
+                    if not under_ws(cand_dir) or any(cand_dir == x or cand_dir.startswith(x + "/") for x in excl):
+                        continue
+                    cand_manifest = "Cargo.toml" if cand_dir == "." else f"{cand_dir}/Cargo.toml"
+                    if cand_manifest not in all_manifests or cand_manifest in visited:
+                        continue
+                    visited.add(cand_manifest)
+                    if has_nested_workspace(cand_dir):
+                        continue
+                    if isinstance(load_base_manifest(cand_manifest).get("package"), dict):
+                        found.add(cand_manifest)
+                        queue.append(cand_manifest)
+
             base_members_cache = found
             return found
 
@@ -2381,13 +2457,58 @@ def flow_value(item):
 
 def collect_flow(lines, i, col):
     """Collect a flow collection starting at lines[i][col:], joining continuation lines with newlines.
+    Tracks nesting/quote state incrementally in O(total chars) and runs yaml_flow_split once.
     Returns (status, items, i_end, end_idx, buf)."""
-    buf = lines[i][col:]
-    status, items, end = yaml_flow_split(buf, 0)
-    while status == "open" and i + 1 < len(lines):
+    pairs = {"[": "]", "{": "}"}
+    first = lines[i][col:]
+    chunks = [first]
+    stack = [first[0]]
+    q, escaped, prev, done = None, False, first[0], False
+
+    def scan_chunk(seg, start_idx):
+        nonlocal q, escaped, prev, done
+        j, m = start_idx, len(seg)
+        while j < m:
+            ch = seg[j]
+            if q is None:
+                if ch in ("'", '"') and (prev.isspace() or prev in "[{,:"):
+                    q = ch
+                elif ch in pairs:
+                    stack.append(ch)
+                elif ch in "]}":
+                    if pairs[stack[-1]] != ch:
+                        done = True
+                        return
+                    stack.pop()
+                    if not stack:
+                        done = True
+                        return
+            elif q == "'":
+                if ch == "'":
+                    if j + 1 < m and seg[j + 1] == "'":
+                        j += 1
+                    else:
+                        q = None
+            elif escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                q = None
+            prev = ch
+            j += 1
+
+    scan_chunk(first, 1)
+    while not done and i + 1 < len(lines):
         i += 1
-        buf += "\n" + lines[i]
-        status, items, end = yaml_flow_split(buf, 0)
+        if q == '"' and escaped:
+            escaped = False
+        prev = "\n"
+        nxt = lines[i]
+        chunks.append(nxt)
+        scan_chunk(nxt, 0)
+    buf = "\n".join(chunks)
+    status, items, end = yaml_flow_split(buf, 0)
     return status, items, i, end, buf
 
 
@@ -2519,7 +2640,7 @@ YAML_VERSION_KEYS = frozenset(("toolchain", "rust", "rust-version", "msrv", "rus
 YAML_PROP = re.compile(r"(?:&[^\s,\[\]{}]+|!<[^>\s]*>|![^\s,\[\]{}]*)(?:\s+|$)")
 YAML_BLOCK_HDR = re.compile(r"[|>](?:[1-9][+-]?|[+-][1-9]?)?")
 YAML_FLOAT = re.compile(r"[+-]?\d[\d_]*\.\d[\d_]*")
-YAML_KEY = re.compile(r"""^(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)'|([^\s'"\[{?][^:]*?))[ \t]*:(?:[ \t]+(.*)|$)""")
+YAML_KEY = re.compile(r"""^(?:(?:"((?:[^"\\]|\\.)*)"|'((?:[^']|'')*)')[ \t]*|([^\s'"\[{?][^:]*+)):(?:[ \t]+(.*)|$)""")
 YAML_DASH = re.compile(r"-(?:[ \t]+|$)")
 
 

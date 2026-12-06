@@ -249,6 +249,8 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
             "CLIPPY_CONF_DIR": "/tmp/evil-clippy",
             "RUSTFMT": "/usr/bin/true",
         }
+        self.plan["ratchet_packages"] = ""
+        self.plan["ratchet_allow:core"] = ""
         self.env.update(bypass)
         self.env["CARGO_BUILD_WARNINGS"] = "allow"
         self.env["LC_ALL"] = "pt_BR.UTF-8"
@@ -269,6 +271,13 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
             self.assertEqual(env.get("LC_ALL"), "C")
             self.assertEqual(env.get("CARGO_TERM_COLOR"), "never")
             self.assertEqual(env.get("CARGO_TARGET_DIR"), "/tmp/keep-cache")
+        # Even when a rustc-level ratchet omits CARGO_BUILD_WARNINGS=deny, ambient allow is still stripped.
+        self.plan["ratchet_packages"] = "core"
+        self.plan["ratchet_allow:core"] = "-A missing_docs"
+        result_r = self.run_check("clippy")
+        self.assertEqual(result_r.returncode, 0, result_r.stderr)
+        for rec in [e for e in self.envs if e["exe"] == "cargo"]:
+            self.assertNotIn("CARGO_BUILD_WARNINGS", rec["env"])
 
     def test_clippy_forbids_missing_safety_doc(self):
         result = self.run_check("clippy")
@@ -665,6 +674,53 @@ if exe == "cargo" and "clippy" in args: sys.exit(int(os.environ.get("CLIPPY_STAT
         policy = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(policy)
         self.assertEqual(match.group(1), policy.MIRI_MIN_NIGHTLY)
+
+    def test_v151_clippy_build_warnings_and_dylib_only_nextest(self):
+        # No ratchets -> CARGO_BUILD_WARNINGS=deny is exported
+        self.plan["ratchet_packages"] = ""
+        self.plan["ratchet_allow:core"] = ""
+        res_clean = self.run_check("clippy")
+        self.assertEqual(res_clean.returncode, 0, res_clean.stderr)
+        clippy_envs = [e["env"] for e in self.envs if e["exe"] == "cargo" and "clippy" in e["args"]]
+        self.assertTrue(clippy_envs and all(e.get("CARGO_BUILD_WARNINGS") == "deny" for e in clippy_envs))
+
+        # Clippy-only ratchet -> CARGO_BUILD_WARNINGS=deny remains exported
+        self.plan["ratchet_packages"] = "core"
+        self.plan["ratchet_allow:core"] = "-A clippy::unwrap_used"
+        res_clippy_r = self.run_check("clippy")
+        self.assertEqual(res_clippy_r.returncode, 0, res_clippy_r.stderr)
+        clippy_envs = [e["env"] for e in self.envs if e["exe"] == "cargo" and "clippy" in e["args"]]
+        self.assertTrue(clippy_envs and all(e.get("CARGO_BUILD_WARNINGS") == "deny" for e in clippy_envs))
+
+        # Rustc-level ratchet (e.g. missing_docs) -> CARGO_BUILD_WARNINGS omitted so dependents pass
+        self.plan["ratchet_packages"] = "core"
+        self.plan["ratchet_allow:core"] = "-A missing_docs"
+        res_rustc_r = self.run_check("clippy")
+        self.assertEqual(res_rustc_r.returncode, 0, res_rustc_r.stderr)
+        clippy_envs = [e["env"] for e in self.envs if e["exe"] == "cargo" and "clippy" in e["args"]]
+        self.assertTrue(clippy_envs and all("CARGO_BUILD_WARNINGS" not in e for e in clippy_envs))
+
+        # dylib-only library under nextest skips cargo test --workspace --doc
+        self.plan["test_runner"] = "nextest"
+        self.plan["nextest_ci_profile"] = ""
+        self.plan["nextest_nightly_profile"] = ""
+        self.env["FAKE_METADATA"] = json.dumps({
+            "workspace_members": ["dyl"],
+            "packages": [{"id": "dyl", "name": "dyl", "features": {}, "dependencies": [], "targets": [{"kind": ["dylib"]}]}],
+        })
+        res_dylib = self.run_check("test")
+        self.assertEqual(res_dylib.returncode, 0, res_dylib.stderr)
+        self.assertFalse(any(c[:2] == ["cargo", "test"] and "--doc" in c for c in self.calls), self.calls)
+
+        # Dual ["lib", "dylib"] target still runs cargo test --workspace --doc
+        self.env["FAKE_METADATA"] = json.dumps({
+            "workspace_members": ["dual"],
+            "packages": [{"id": "dual", "name": "dual", "features": {}, "dependencies": [], "targets": [{"kind": ["lib", "dylib"]}]}],
+        })
+        res_dual = self.run_check("test")
+        self.assertEqual(res_dual.returncode, 0, res_dual.stderr)
+        self.assertTrue(any(c[:2] == ["cargo", "test"] and "--doc" in c for c in self.calls), self.calls)
+        self.env.pop("FAKE_METADATA")
 
 
 if __name__ == "__main__":

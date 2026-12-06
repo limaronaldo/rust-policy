@@ -21,18 +21,18 @@ env:
   CARGO_NET_RETRY: "10"
   RUST_BACKTRACE: "1"
   # BEGIN managed sums (scripts/release.py writes this block; do not edit by hand)
-  POLICY_VERSION: "1.5.0"
+  POLICY_VERSION: "1.5.1"
   POLICY_REPO: "limaronaldo/rust-policy"
   POLICY_FILE_SUMS: |
-    cacbb95e05e371d5e001f06abd0e50153dbe954a2b197870c76fa269c0800a43  .rust-policy/check.sh
-    20d8e5f4bf223351b788af3ad89094a9b1df504e1812523629560b5c9919525a  .rust-policy/policy.py
+    74008f9d3c25c9fc60f0c279aee3c710140ba19570ab5461aaa09ee2851c5439  .rust-policy/check.sh
+    230968026763e204d79c576536cfc8f6d0a38ea44f76662cd10341bd63bde03b  .rust-policy/policy.py
     6244f50b2b980e584171d72e8036cdf6c39d3366c2c253fa4a0b6919804e56fe  docs/rust-policy/guide.md
     3995cf67c5b9b34c81196fb3bfc3107c48a30a26423766bac7ba05794b2da520  .claude/agents/rust-reviewer.md
     9c2cb660d9b6220967255e54a4aba34e77e5b4fe7f87619162cc4d447a99107c  .codex/agents/rust-reviewer.toml
-    8399a524125d7722545af290a4b9684a920aec52c5ddcc43ee00991ac2796c74  docs/rust-policy/AGENTS.rust.md
+    919791455aa9a4e11fab310c7bb60cd3fa67dbc1b2949c46c77495c467417801  docs/rust-policy/AGENTS.rust.md
   POLICY_BLOCK_SUMS: |
-    8399a524125d7722545af290a4b9684a920aec52c5ddcc43ee00991ac2796c74  AGENTS.md
-    4f02ccac9db042cd009b3b96d8470cb5c9fafd8b66f55ac6439777482e42da38  CLAUDE.md
+    919791455aa9a4e11fab310c7bb60cd3fa67dbc1b2949c46c77495c467417801  AGENTS.md
+    c2933cb9cedef00b4abd75df912772b0ac409c9c319eded50b9db80d285946ab  CLAUDE.md
   POLICY_CALLER_SUM: "7127d64cc0a1851fcb4d178b4869885ead30939f676488f3ea8a3ebc14994ab8"
   # END managed sums
 

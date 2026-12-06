@@ -2,7 +2,7 @@
 
 The central repository that adopts the Rust Super Guide across MBRAS repositories. It owns the guide,
 the reusable CI workflow, the tools every consumer runs, the templates the installer writes, the
-ruleset, and the tests that prove all of it. Version 1.5.0, guide 1.5.0.
+ruleset, and the tests that prove all of it. Version 1.5.1, guide 1.5.0.
 
 ## How it works
 
@@ -66,7 +66,7 @@ destinations or ancestor directories, and the installer validates its planned wr
 ```bash
 git clone git@github.com:limaronaldo/rust-policy.git
 cd rust-policy
-git switch --detach v1.5.0
+git switch --detach v1.5.1
 python3 scripts/install.py --target ../my-repo --owners @mbras/rust-policy-owners \
   --reviewers @mbras/engineers --policy-sha "$(git rev-parse HEAD)" --edit-sources
 cd ../my-repo
@@ -75,7 +75,7 @@ base_sha="$(git rev-parse origin/main)"
 bash .rust-policy/check.sh ci --base "$base_sha"
 git switch -c adopt-rust-policy
 git add -A
-git commit -m "Adopt rust-policy 1.5.0"
+git commit -m "Adopt rust-policy 1.5.1"
 ```
 
 `--reviewers` adds a catch-all CODEOWNERS line, so every pull request needs a human from that team
@@ -221,7 +221,7 @@ M18 to M22, M24, M25, M28, M31, M32, M34) are refused.
 ## Verification status
 
 Run `tests/run.sh`, `shellcheck tools/check.sh`, and `actionlint .github/workflows/rust-ci.yml`
-before publishing any release. This `1.5.0` release (guide `1.5.0`, default stable Rust `1.100.1`)
+before publishing any release. This `1.5.1` release (guide `1.5.0`, default stable Rust `1.100.1`)
 ships self-tests across six Python modules (`test_workflow`, `test_policy`, `test_install`,
 `test_admin_scripts`, `test_check_orchestration`, and real-Cargo `test_check_sh`), pinned to
 `cargo-deny 0.20.2`, `cargo-nextest 0.9.152`, and `cargo-fuzz 0.13.2` in the reusable workflow.

@@ -331,6 +331,19 @@ class CheckScript(unittest.TestCase):
 
         self.expect("clippy", add_unsafe_to_safe_app, want_fail=True, needle="unsafe-code")
 
+    def test_v151_rustc_ratchet_on_path_dep_does_not_fail_dependent_clippy(self):
+        def add_workspace_missing_docs_ratchet(repo):
+            self.ratcheted(repo, 2)
+            edit(repo, "Cargo.toml", lambda t: t.replace("[workspace.lints.rust]\n", '[workspace.lints.rust]\nmissing_docs = "warn"\n'))
+
+        self.expect("clippy", add_workspace_missing_docs_ratchet, want_fail=False)
+
+        def add_real_warning_in_dependent(repo):
+            add_workspace_missing_docs_ratchet(repo)
+            edit(repo, "crates/app/src/main.rs", lambda t: t + "\nfn bad_ret() -> u8 {\n    return 1;\n}\n")
+
+        self.expect("clippy", add_real_warning_in_dependent, want_fail=True, needle="needless_return")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)
